@@ -39,7 +39,11 @@ from .model import TransformerActorCritic
 def _load_policy(
     checkpoint_path: Path, device: torch.device
 ) -> Tuple[TransformerActorCritic, Dict[str, Any]]:
-    """Load saved TransformerActorCritic weights and its architecture config."""
+    """Load saved TransformerActorCritic weights for inference/eval.
+
+    Training-only auxiliary modules (``target_vit``, ``aux_next_latent_head``,
+    ``aux_raycast_head``) are excluded during inference and evaluation.
+    """
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     cfg = ckpt["config"]
     model = TransformerActorCritic(
@@ -51,8 +55,20 @@ def _load_policy(
         n_heads=int(cfg["n_heads"]),
         gated=bool(cfg.get("gated", False)),
         log_std_min=float(cfg.get("log_std_min", TransformerActorCritic.LOG_STD_MIN)),
+        obs_mode=str(cfg.get("obs_mode", "raycast")),
+        image_size=int(cfg.get("image_size", 64)),
+        vision_embed_dim=int(cfg.get("vision_embed_dim", 64)),
+        detach_critic=bool(cfg.get("detach_critic", False)),
+        aux_raycast_dim=0,
+        aux_next_latent=False,
     ).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    aux_prefixes = ("target_vit.", "aux_next_latent_head.", "aux_raycast_head.")
+    filtered_sd = {
+        k: v
+        for k, v in ckpt["model_state_dict"].items()
+        if not k.startswith(aux_prefixes)
+    }
+    model.load_state_dict(filtered_sd, strict=True)
     model.eval()
     return model, cfg
 

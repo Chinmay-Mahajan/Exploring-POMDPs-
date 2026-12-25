@@ -574,6 +574,10 @@ def _car_body_xml(
       <site name="{prefix}_nose_stripe" type="box" pos="0.34 0.0 0.095" size="0.08 0.18 0.01"
             rgba="{stripe_rgba}"/>
 
+      <!-- Front-facing F1 T-cam egocentric RGB camera (looks along +X, pitched 14 deg down) -->
+      <camera name="{prefix}_ego_cam" pos="0.22 0.0 0.52"
+              xyaxes="0 -1 0 0.241922 0 0.970296" fovy="75"/>
+
       <!-- Front-facing +/-60 deg rangefinder sites -->
 {ray_sites_xml}
 
@@ -828,10 +832,13 @@ def build_race_mjcf_xml(
   <visual>
     <global offwidth="1280" offheight="720"/>
     <headlight ambient="0.45 0.45 0.48" diffuse="0.72 0.72 0.72" specular="0.2 0.2 0.2"/>
-    <map znear="0.05" zfar="{zfar:.1f}"/>
+    <!-- znear is scaled by model.stat.extent in MuJoCo; 0.002 keeps near clip ~0.1m on large circuits -->
+    <map znear="0.002" zfar="{zfar:.1f}"/>
   </visual>
 
   <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.48 0.68 0.92" rgb2="0.20 0.28 0.42"
+             width="256" height="256"/>
     <texture name="asphalt_tex" type="2d" builtin="checker" width="512" height="512"
              rgb1="0.30 0.32 0.35" rgb2="0.27 0.29 0.32"/>
     <material name="asphalt_mat" texture="asphalt_tex" texrepeat="{tex_rep_x} {tex_rep_y}" reflectance="0.06"/>

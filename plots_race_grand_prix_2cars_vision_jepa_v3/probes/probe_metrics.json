@@ -1,0 +1,10 @@
+{
+  "checkpoint": "checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt",
+  "n_samples": 2000,
+  "r2_speed_vit_e": 0.4144,
+  "r2_speed_gtrxl_z": 0.7295,
+  "delta_r2_speed": 0.3151,
+  "r2_wall_vit_e": 0.2374,
+  "r2_wall_gtrxl_z": 0.5468,
+  "delta_r2_wall": 0.3095
+}

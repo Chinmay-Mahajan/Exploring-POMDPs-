@@ -2,14 +2,27 @@
 
 A pure-PyTorch reinforcement learning project (zero black-box RL libraries) that trains 4-wheel rear-drive, front-steering cars in **MuJoCo** under **genuine partial observability (POMDP)** using a **GTrXL GRU-Gated Pre-LN Causal Transformer** trained end-to-end with **PPO + GAE**.
 
-The project progresses across two phases:
+The project progresses across three phases:
 * **Phase 1 — Single-Car POMDP Obstacle Navigation:** Navigating around static obstacles to a goal beacon using only noisy forward rangefinders and egocentric goal bearings (**100% goal success**).
-* **Phase 2 — $N$-Car Competitive Self-Play Racing:** 2 to 6+ cars racing head-to-head on closed-loop circuits—including variable-width roads, tight chicanes, and equal-difficulty branching forks—using a **single shared GTrXL policy** with decentralized per-car execution (**97.5–100% clean finishes, 5% DNF rate, and 7+ clean overtakes per race**).
+* **Phase 2 — $N$-Car Competitive Self-Play Racing (Raycast):** 2 to 6+ cars racing head-to-head on closed-loop circuits—including variable-width roads, tight chicanes, and equal-difficulty branching forks—using a **single shared GTrXL policy** with decentralized per-car execution (**97.5–100% clean finishes, 5% DNF rate, and 7+ clean overtakes per race**).
+* **Phase 3 — Pixels-Only Vision Racing (Hybrid ViT + JEPA EMA + GTrXL):** Swapping raycasts completely for **raw `64×64` egocentric RGB camera frames** (zero raycasts, zero lookahead cues!) trained end-to-end with a **Hybrid ViT → GTrXL** backbone, **JEPA EMA next-latent cosine supervision + VICReg variance regularization**, detached critic, and 3-group gradient clipping (**100% deterministic lap finishes across 8/8 seeds, `15.1 s` laps with overtaking, and temporal speed $R^2 = 0.73$**).
 
 ---
 
-## Video Demo
+## Visual Demos
 
+### Pixels-Only Vision Racing — Full-Lap Ego Camera vs. ViT Attention Overlay
+Full-lap onboard camera feed (`grand_prix`, `15.1 s` winning lap with live overtake, **zero raycasts**): **Left** = raw `64×64` egocentric RGB camera; **Right** = last-layer `HybridViTEncoder` `[CLS]`-to-patch attention heatmap showing the ViT ignoring the sky and locking onto apex curbs, lane lines, and rival cars:
+
+**P1 Winner Perspective (`RED`, seed 13 — clean overtake to 1st place):**
+
+![Full-Lap Egocentric Camera vs ViT Attention Overlay — P1](assets/vision_ego_attention.gif)
+
+**P2 Trailing-Car Perspective (`BLUE`, seed 7 — bumper-to-bumper chase, `99.1%` finish):** shows how the ViT actively tracks the rival car directly ahead, lights up the open passing gap beside it, and locks onto its flank during wheel-to-wheel cornering without colliding:
+
+![Full-Lap Egocentric Camera vs ViT Attention Overlay — P2 Trailing Car](assets/vision_ego_attention_p2.gif)
+
+### 4-Car Raycast Racing — 3D Broadcast Demo
 > **Full HD Demo (1280×720 MP4, 21 s):** [assets/demo_race.mp4](assets/demo_race.mp4) — 4-car shared-policy racing on `mega_circuit` with live 3D rangefinder laser rays (**magenta** = rival spotted, **red/yellow/green** = wall distance), live F1 leaderboard, randomized speeds, overtake banners, and a clean 4/4 checkered-flag finish.
 
 ![4-Car POMDP Racing Demo Preview](assets/demo_preview.gif)
@@ -25,22 +38,26 @@ The project progresses across two phases:
 ├── plan.md                               # Original Phase 1 specification
 ├── README.md                             # Complete documentation & reference guide
 ├── assets/
-│   ├── demo_race.mp4                     # Full HD (1280x720) showcase video demo
-│   ├── demo_preview.gif                  # Compact animated preview embedded above
+│   ├── vision_ego_attention.gif          # Full-lap split raw ego camera vs ViT attention (P1 winner, overtake)
+│   ├── vision_ego_attention_p2.gif       # Full-lap split raw ego camera vs ViT attention (P2 rival-tracking chase)
+│   ├── demo_race.mp4                     # Full HD (1280x720, 21s) 4-car broadcast video demo
+│   ├── demo_preview.gif                  # Compact 4-car racing preview GIF
 │   └── split_circuit_map.png             # Top-down blueprint of split_circuit
 ├── pomdp_car_mujoco/
 │   ├── __init__.py
-│   ├── model.py                          # GTrXL GRU-Gated Pre-LN Causal Transformer Actor-Critic (170k params)
-│   ├── buffer.py                         # Rolling K-step ContextWindowBuffer + SequenceRolloutBuffer (masked GAE)
+│   ├── vision.py                         # HybridViTEncoder (2-layer Conv stem -> 8x8 -> 2-layer Pre-LN ViT)
+│   ├── model.py                          # GTrXLActorCritic (raycast or vision + EMA target_vit + JEPA/aux heads)
+│   ├── buffer.py                         # ContextWindowBuffer + SequenceRolloutBuffer + VisionSequenceRolloutBuffer
 │   ├── assets.py                         # Phase 1 MJCF generator (car, walls, obstacles, goal, 15 rays)
 │   ├── env.py                            # Phase 1 Gymnasium POMDP wrapper (MuJoCoCarPOMDP)
 │   ├── train_ppo.py                      # Phase 1 headless parallel PPO trainer
-│   ├── eval_view.py                      # Phase 1 macOS mjpython viewer + State vs. Obs telemetry
-│   ├── plot_attention.py                 # Causal self-attention heatmap & 2D trajectory visualizer
-│   ├── race_assets.py                    # Phase 2 N-car & closed-loop track generator (4 circuits + split islands)
-│   ├── race_env.py                       # Phase 2 N-car POMDP wrapper (torque drive, noisy rays, DNF, overtakes)
-│   ├── train_race_ppo.py                 # Phase 2 shared-policy self-play PPO trainer + 6-panel diagnostics
-│   ├── eval_race_view.py                 # Phase 2 macOS mjpython N-car race viewer + dynamics/pursuit overrides
+│   ├── eval_view.py                      # Phase 1 macOS mjpython viewer + policy loader (excludes train-only aux)
+│   ├── plot_attention.py                 # Phase 1 causal self-attention heatmap & 2D trajectory visualizer
+│   ├── race_assets.py                    # Phase 2/3 N-car, F1 T-cam, & closed-loop circuits (4 tracks + split islands)
+│   ├── race_env.py                       # Phase 2/3 N-car POMDP wrapper (raycast OR 64x64/84x84 egocentric RGB)
+│   ├── train_race_ppo.py                 # Shared-policy PPO trainer (3-group clip, JEPA EMA, VICReg, 8-panel plots)
+│   ├── eval_race_view.py                 # Interactive mjpython N-car race viewer (raycast & vision checkpoints)
+│   ├── eval_vision_probes.py             # ViT [CLS] attention overlays, full-race split GIF, & e_t vs z_t probes
 │   └── record_demo.py                    # Headless MuJoCo offscreen HD MP4 & GIF demo recorder
 ├── checkpoints*/                         # Saved best / latest / periodic .pt weights & training_history.json
 └── plots*/                               # Reward curves & 6-panel training dashboards
@@ -48,23 +65,79 @@ The project progresses across two phases:
 
 ---
 
-## Model Architecture: GTrXL-Gated Pre-LN Causal Transformer
+## Full Architecture Flowchart (Vision JEPA + Hybrid ViT + GTrXL-PPO)
 
-Implemented from scratch in `pomdp_car_mujoco/model.py` (`TransformerActorCritic`):
+```mermaid
+flowchart TD
+    ENV["MuJoCo N-Car Race Arena (action_repeat=2, dt=0.10s)"]
+    CAM["Per-Car F1 T-Cam Egocentric RGB Frame I_t (3 x 64 x 64, [0,1])"]
+    CAM_NEXT["Next-Step RGB Frame I_{t+1} (Training Only)"]
 
-* **Token Construction:** At each step $t$, each agent builds a token combining its current partial observation with its own previous action and scaled reward:
-  $$\tau_t^{(i)} = \big[\, o_t^{(i)},\; a_{t-1}^{(i)},\; r_{t-1}^{(i)} \,\big]$$
-  * Phase 1 token dim: `18 + 2 + 1 = 21`
-  * Phase 2 token dim: `48 + 2 + 1 = 51` (**invariant to number of cars $N$**, so the exact same weights drive 2, 4, or 6+ cars)
-* **Context Window:** Rolling **`K = 16`** timesteps (`0.8 s` at `20 Hz` control rate).
-* **Backbone (~170,181 parameters in Phase 2):**
-  * Input linear projection (`51 → 64`) + learned positional embedding `[1, 16, 64]`.
-  * **`L = 2` Pre-LN Causal Transformer Blocks** (`d_model = 64`, `n_heads = 4`, `d_ff = 256`) with **GTrXL GRU-style residual gates** (`gate_bias = 2.0`, initialized near identity so gradients flow smoothly from iteration 1).
-  * **Causal + Episode-Boundary Attention Mask (`build_causal_episode_mask`)**: blocks future tokens (`j > i`) *and* strictly blocks attention across episode resets or post-DNF boundaries so prior races never leak into the current context.
-  * Final `LayerNorm(64)`.
-* **Actor & Critic Heads** (reading latest latent belief $z_t \in \mathbb{R}^{64}$):
-  * **Actor:** `Linear(64 → 2)` + `tanh` mean for continuous `(throttle/brake, steering) ∈ [-1, 1]²`, with learnable state-independent `actor_log_std` clamped to **`[-2.5, 0.0]`** ($\sigma \ge e^{-2.5} \approx 0.082$) to prevent late-stage Gaussian collapse.
-  * **Critic:** `Linear(64 → 1)` estimating scaled value $V_\theta(z_t)$.
+    subgraph VIT_ONLINE["Online HybridViTEncoder (~110k params)"]
+        STEM["2-Layer Stride-2 Conv2d Stem (ChannelLN + GELU + AdaptiveAvgPool -> 8x8 Grid)"]
+        PATCH["64 Spatial Patch Tokens + Learnable [CLS] + 2D PosEmbed (65 x 64)"]
+        VIT_BLK["2-Layer Pre-LN Vision Transformer (d=64, 4 Heads, GELU MLP)"]
+        POOL["[CLS] Token Projection + LayerNorm -> Visual Embedding e_t (R^64)"]
+        STEM --> PATCH --> VIT_BLK --> POOL
+    end
+
+    subgraph TEMPORAL["GTrXL Temporal Belief Backbone (K=16 Rolling Context)"]
+        TOK["Compose Token tau_t = [e_t, a_{t-1}, r_{t-1}] (R^67) + Learned PosEmbed"]
+        MASK["Causal + Episode/DNF Boundary Attention Mask"]
+        GTRXL["2-Layer GRU-Gated Pre-LN Causal Transformer (d=64, 4 Heads, gate_bias=0.5)"]
+        ZOUT["Final LayerNorm -> Temporal Latent Belief z_t (R^64)"]
+        TOK --> GTRXL
+        MASK --> GTRXL
+        GTRXL --> ZOUT
+    end
+
+    subgraph HEADS["Policy & Detached Value Heads"]
+        ACTOR["Actor Head (Linear 64->2, init gain=0.10, tanh mean, log_std in [-2.5, 0.0])"]
+        ACT["Continuous Action a_t = (throttle/brake, steer) -> Back to MuJoCo"]
+        DET["Stop-Gradient: z_t.detach() (--detach-critic)"]
+        CRITIC["Critic Head (Linear 64->1, Clipped SmoothL1 on r/20, vf_coef=0.25)"]
+        ACTOR --> ACT
+        DET --> CRITIC
+    end
+
+    subgraph JEPA["JEPA Self-Supervised Auxiliary Branch (Training Only, Excluded at Eval)"]
+        EMA["Frozen EMA Target ViT (tau=0.99, updated after optimizer.step)"]
+        PRED["Predictor MLP f_psi([z_t, a_t.detach()]) -> LayerNorm + GELU -> pred_e_{t+1}"]
+        COS["Masked Cosine Loss: 0.15 * (1 - cos(pred_e_{t+1}, target_e_{t+1}))"]
+        VIC["VICReg Variance Hinge: 0.10 * ReLU(0.25 - per_dim_std(e_t))"]
+        EMA --> COS
+        PRED --> COS
+    end
+
+    CLIP["3-Group Independent Grad Clip (max_norm=0.5 each): ViT | GTrXL+Actor | Critic + Per-Minibatch KL Guard (0.015)"]
+
+    ENV --> CAM --> STEM
+    ENV -.-> CAM_NEXT -.-> EMA
+    POOL --> TOK
+    POOL -.-> VIC
+    ZOUT --> ACTOR
+    ZOUT --> DET
+    ZOUT -.-> PRED
+    ACT -.-> ENV
+    ACTOR --> CLIP
+    CRITIC --> CLIP
+    COS --> CLIP
+    VIC --> CLIP
+    CLIP -.->|"EMA tau=0.99"| EMA
+```
+
+### Architecture Specifications — `pomdp_car_mujoco/vision.py` & `pomdp_car_mujoco/model.py`
+
+* **Token Construction:**
+  $$\tau_t^{(i)} = \big[\, o_t^{(i)} \text{ or } e_t^{(i)},\; a_{t-1}^{(i)},\; r_{t-1}^{(i)} \,\big]$$
+  * Phase 1 (raycast): `18 + 2 + 1 = 21` dims
+  * Phase 2 (raycast): `48 + 2 + 1 = 51` dims (invariant to $N$)
+  * Phase 3 (vision): `64 + 2 + 1 = 67` dims (`HybridViTEncoder` embedding `e_t ∈ R^64`, invariant to $N$)
+* **Context Window:** Rolling **`K = 16`** timesteps (`0.8 s` at 20 Hz raycast; `1.6 s` at 10 Hz vision with `action_repeat = 2`).
+* **Backbone Parameters:**
+  * Raycast `GTrXLActorCritic`: **`170,181`** params (`L = 2`, `d_model = 64`, `n_heads = 4`, GRU gates `gate_bias = 0.5`).
+  * Vision `GTrXLActorCritic` (inference): **`~281k`** params (`110k` Hybrid ViT + `171k` GTrXL/Actor/Critic); JEPA `target_vit` + `predictor` are **automatically excluded during eval/inference** (`_load_policy` in `eval_view.py`).
+* **3-Group Independent Gradient Clipping (`max_grad_norm = 0.5` each):** Clips `vision_encoder.*`, `GTrXL + Actor + Aux`, and `critic.*` independently so large ViT or Critic gradients never shrink GTrXL/Actor updates.
 
 ### Decentralized Execution, Shared-Parameter Self-Play
 In Phase 2, all $N$ cars share a **single network $\theta$**, yet their observations and 16-step memory windows are **strictly separated** across the batch dimension (`[N_agents, K=16, 51]`):
@@ -146,9 +219,21 @@ In Phase 2, all $N$ cars share a **single network $\theta$**, yet their observat
 
 ---
 
-## Training Results & Zero-Shot Generalization
+## Training Results & Diagnostics
 
-### 6-Panel Training Dashboard — 4-Car `mega_circuit` (1,200 Iterations)
+### Phase 3: Pixels-Only JEPA Vision Racing — 8-Panel Dashboard (`grand_prix`, 800 Iterations, Zero Raycasts)
+Trained purely from `64×64` egocentric RGB frames with JEPA EMA (`tau = 0.99`), VICReg variance hinge (`e_t_std ≈ 0.40–0.75`), detached critic, `actor_gain = 0.10`, `gate_bias = 0.5`, and 3-group gradient clipping:
+* **Evaluation (`latest_race_model.pt`):** **8/8 (100%) clean full-lap finishes, 16/16 cars alive**; **`best_race_model.pt`** hits **`15.1 s`** winning laps with clean overtaking.
+* **Linear Probe Check (`eval_vision_probes.py`, 2,000 steps, chronological 80/20 split):** confirms the temporal GTrXL genuinely infers hidden physics from frame history:
+
+| Probed Hidden State Quantity | Single-Frame ViT (`e_t`) $R^2$ | Temporal ViT + GTrXL (`z_t`) $R^2$ | **Temporal Gain** |
+|---|---:|---:|---:|
+| **True Car Forward Speed (m/s)** | `0.414` | **`0.730`** | **`+0.315`** |
+| **Nearest Wall Distance (m)** | `0.237` | **`0.547`** | **`+0.310`** |
+
+![Phase 3 Pixels-Only JEPA Vision 8-Panel Dashboard](plots_race_grand_prix_2cars_vision_jepa_v3/race_training_curves.png)
+
+### Phase 2: Raycast 4-Car `mega_circuit` — 6-Panel Dashboard (1,200 Iterations)
 Achieved **97.5–100% clean finish rate**, **5% car DNF rate**, **`+451` mean return**, **`36–39 s` laps**, and **rock-solid KL `< 0.0045`** with zero collapse across all 1,200 iterations:
 
 ![Phase 2 4-Car Mega Circuit 6-Panel Dashboard](plots_race_mega_v2_4cars/race_training_curves.png)
@@ -182,7 +267,41 @@ python3 -m venv .venv && source .venv/bin/activate && pip install -r req.txt
 ```
 > **macOS Viewer Note:** Interactive rendering (`eval_view.py`, `eval_race_view.py`) requires **`mjpython`** on macOS. Headless training (`train_ppo.py`, `train_race_ppo.py`) and offscreen video recording (`record_demo.py`) use standard **`python`**.
 
-### Phase 2 — Multi-Car Racing (Train, View, Record)
+### Phase 3 — Pixels-Only Vision Racing (JEPA EMA + Hybrid ViT + GTrXL)
+```bash
+source .venv/bin/activate
+
+# 1. Train pixels-only vision racer with JEPA EMA + VICReg + 3-group grad clip (zero raycasts)
+python -m pomdp_car_mujoco.train_race_ppo \
+  --obs-mode vision --image-size 64 --action-repeat 2 \
+  --track grand_prix --num-cars 2 --num-races 2 \
+  --rollout-steps 128 --minibatch-chunks 16 --iterations 800 \
+  --detach-critic --gate-bias 0.5 \
+  --aux-next-latent --aux-coef 0.15 --ema-tau 0.99 \
+  --var-reg-coef 0.10 --var-target 0.25 \
+  --lr 1e-4 --target-kl 0.015 --device mps \
+  --save-dir checkpoints_race_grand_prix_2cars_vision_jepa_v3 \
+  --plot-dir plots_race_grand_prix_2cars_vision_jepa_v3
+
+# (Optional dense depth ablation: replace --aux-next-latent with --aux-raycast --aux-raycast-coef 0.5)
+
+# 2. Watch trained vision racers live in 3D MuJoCo (press [ or ] to view onboard car0_ego_cam!)
+mjpython -m pomdp_car_mujoco.eval_race_view \
+  --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
+  --rays none --episodes 5
+
+# 3. Run ViT [CLS] attention heatmaps & e_t vs. z_t linear probes
+python -m pomdp_car_mujoco.eval_vision_probes \
+  --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
+  --probe-steps 2000 --clip-steps 80 --deterministic --device mps
+
+# 4. Generate full-lap split Raw Ego Camera vs. ViT Attention Overlay GIF
+python -m pomdp_car_mujoco.eval_vision_probes \
+  --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
+  --full-race-gif assets/vision_ego_attention.gif --seed 13 --car-idx 0 --device mps
+```
+
+### Phase 2 — Multi-Car Racing (Raycast: Train, View, Record)
 ```bash
 source .venv/bin/activate
 

@@ -33,8 +33,13 @@ import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-from .buffer import ContextWindowBuffer, SequenceRolloutBuffer, compose_tokens  # noqa: E402
-from .model import TransformerActorCritic  # noqa: E402
+from .buffer import (  # noqa: E402
+    ContextWindowBuffer,
+    SequenceRolloutBuffer,
+    VisionSequenceRolloutBuffer,
+    compose_tokens,
+)
+from .model import GTrXLActorCritic, TransformerActorCritic  # noqa: E402
 from .race_env import MuJoCoRacePOMDP  # noqa: E402
 from .train_ppo import (  # noqa: E402
     _compute_bootstrap_values,
@@ -58,19 +63,43 @@ class VectorRaceEnv:
         self.envs = [MuJoCoRacePOMDP(**env_kwargs) for _ in range(self.num_races)]
         self.num_cars = self.envs[0].num_cars
         self.num_agents = self.num_cars * self.num_races
+        self.obs_mode = self.envs[0].obs_mode
+        self.image_size = self.envs[0].image_size
         self.obs_dim = self.envs[0].obs_dim
+        self.raycast_obs_dim = self.envs[0].raycast_obs_dim
+        self.n_rays = self.envs[0].n_rays
         self.act_dim = self.envs[0].act_dim
         self.dt = self.envs[0].dt
         self.track_length = self.envs[0].track_geom.total_length
         self.target_race_dist = self.envs[0].target_race_dist
         self._base_seed = int(seed)
+        self.last_frames_u8 = np.zeros(
+            (self.num_agents, 3, self.image_size, self.image_size), dtype=np.uint8
+        )
+        self.last_raycast_obs = np.zeros(
+            (self.num_agents, self.raycast_obs_dim), dtype=np.float32
+        )
+
+    def close(self) -> None:
+        for env in self.envs:
+            env.close()
+
+    def _alloc_obs(self) -> np.ndarray:
+        if self.obs_mode == "vision":
+            return np.empty(
+                (self.num_agents, 3, self.image_size, self.image_size), dtype=np.float32
+            )
+        return np.empty((self.num_agents, self.obs_dim), dtype=np.float32)
 
     def reset(self) -> np.ndarray:
-        obs_all = np.empty((self.num_agents, self.obs_dim), dtype=np.float32)
+        obs_all = self._alloc_obs()
         n = self.num_cars
         for r, env in enumerate(self.envs):
             obs_r, _ = env.reset(seed=self._base_seed + r)
             obs_all[n * r : n * (r + 1)] = obs_r
+            if self.obs_mode == "vision":
+                self.last_frames_u8[n * r : n * (r + 1)] = env.last_frames_u8
+            self.last_raycast_obs[n * r : n * (r + 1)] = env.last_raycast_obs
         return obs_all
 
     def step(
@@ -90,7 +119,7 @@ class VectorRaceEnv:
         (``terminated[car] = True``) while surviving cars keep racing to the finish!
         Post-DNF parked steps carry ``active_masks[car] = 0.0`` so PPO ignores them.
         """
-        next_obs = np.empty((self.num_agents, self.obs_dim), dtype=np.float32)
+        next_obs = self._alloc_obs()
         rewards = np.empty((self.num_agents,), dtype=np.float32)
         terminated = np.zeros((self.num_agents,), dtype=bool)
         truncated = np.zeros((self.num_agents,), dtype=bool)
@@ -132,6 +161,10 @@ class VectorRaceEnv:
                 next_obs[lo:hi] = reset_obs
             else:
                 next_obs[lo:hi] = obs_r
+
+            if self.obs_mode == "vision":
+                self.last_frames_u8[lo:hi] = env.last_frames_u8
+            self.last_raycast_obs[lo:hi] = env.last_raycast_obs
 
         return next_obs, rewards, terminated, truncated, active_masks, final_obs, completed_races
 
@@ -194,6 +227,27 @@ def save_race_plots(history: List[Dict[str, Any]], plot_dir: Path) -> None:
         [np.nan if h.get("grad_norm_total") is None else float(h["grad_norm_total"]) for h in history],
         dtype=np.float64,
     )
+    vit_grad = np.array(
+        [np.nan if h.get("grad_norm_vit") is None else float(h["grad_norm_vit"]) for h in history],
+        dtype=np.float64,
+    )
+    aux_loss_arr = np.array(
+        [np.nan if h.get("aux_loss") is None else float(h["aux_loss"]) for h in history],
+        dtype=np.float64,
+    )
+    aux_cos_arr = np.array(
+        [np.nan if h.get("aux_cosine_loss") is None else float(h["aux_cosine_loss"]) for h in history],
+        dtype=np.float64,
+    )
+    et_std_arr = np.array(
+        [np.nan if h.get("e_t_std") is None else float(h["e_t_std"]) for h in history],
+        dtype=np.float64,
+    )
+    has_vision_panels = bool(
+        np.any(np.nan_to_num(et_std_arr, nan=0.0) > 0.0)
+        or np.any(np.nan_to_num(aux_loss_arr, nan=0.0) > 0.0)
+        or np.any(np.nan_to_num(aux_cos_arr, nan=0.0) > 0.0)
+    )
 
     smooth_ret = _moving_average(mean_ret, window=max(3, min(15, len(iters) // 5 + 1)))
     valid_ret = ~np.isnan(mean_ret)
@@ -236,8 +290,10 @@ def save_race_plots(history: List[Dict[str, Any]], plot_dir: Path) -> None:
     fig.savefig(plot_dir / "reward_vs_iterations.png")
     plt.close(fig)
 
-    # 2. 6-Panel (3x2) Race Dashboard: Performance + Stability + Losses & Transformer Grad Norms
-    fig, axes = plt.subplots(3, 2, figsize=(13.5, 12.2), dpi=140)
+    # 2. 6-Panel (3x2) or 8-Panel (4x2 for Vision) Race Dashboard
+    n_rows = 4 if has_vision_panels else 3
+    fig_h = 15.6 if has_vision_panels else 12.2
+    fig, axes = plt.subplots(n_rows, 2, figsize=(13.5, fig_h), dpi=140)
 
     ax = axes[0, 0]
     if np.any(valid_ret):
@@ -325,6 +381,17 @@ def save_race_plots(history: List[Dict[str, Any]], plot_dir: Path) -> None:
                 label=f"Transformer Block {b_idx} (Layer {b_idx + 1}) Grad Norm",
             )
             has_grad_lines = True
+    if np.any(np.nan_to_num(vit_grad, nan=0.0) > 0.0):
+        valid_vg = ~np.isnan(vit_grad)
+        ax.plot(
+            iters[valid_vg],
+            vit_grad[valid_vg],
+            color="#10B981",
+            linewidth=1.5,
+            alpha=0.85,
+            label="Hybrid ViT Pre-Clip Grad Norm",
+        )
+        has_grad_lines = True
     if np.any(~np.isnan(total_grad)):
         valid_tg = ~np.isnan(total_grad)
         ax.plot(
@@ -334,16 +401,69 @@ def save_race_plots(history: List[Dict[str, Any]], plot_dir: Path) -> None:
             linewidth=1.2,
             alpha=0.55,
             linestyle=":",
-            label="Total Model Pre-Clip Grad Norm",
+            label="Total Policy/Trunk Pre-Clip Grad Norm",
         )
         has_grad_lines = True
     ax.axhline(0.5, color="#EF4444", linestyle="--", linewidth=0.9, alpha=0.65, label="Clip Threshold (0.5)")
-    ax.set_title("Transformer Block Gradient Norms (Pre-Clip, Gradients Flowing In)")
+    ax.set_title("Transformer Block & ViT Gradient Norms (Pre-Clip)")
     ax.set_xlabel("Iteration")
     ax.set_ylabel("L2 Gradient Norm")
     ax.grid(True, linestyle=":", alpha=0.45)
     if has_grad_lines:
         ax.legend(loc="upper right", fontsize=8.0)
+
+    if has_vision_panels:
+        # Panel [3, 0]: Auxiliary Loss (Total Weighted Aux Loss & Raw JEPA Cosine Loss)
+        ax = axes[3, 0]
+        lines_aux = []
+        if np.any(np.nan_to_num(aux_loss_arr, nan=0.0) > 0.0):
+            valid_al = ~np.isnan(aux_loss_arr)
+            lines_aux += ax.plot(
+                iters[valid_al],
+                aux_loss_arr[valid_al],
+                color="#0284C7",
+                linewidth=1.8,
+                label="Weighted Aux Loss (in total PPO loss)",
+            )
+        ax.set_xlabel("Iteration")
+        ax.set_ylabel("Weighted Aux Loss", color="#0284C7")
+        ax.tick_params(axis="y", labelcolor="#0284C7")
+        ax.grid(True, linestyle=":", alpha=0.45)
+        if np.any(np.nan_to_num(aux_cos_arr, nan=0.0) > 0.0):
+            ax2 = ax.twinx()
+            valid_ac = ~np.isnan(aux_cos_arr)
+            lines_aux += ax2.plot(
+                iters[valid_ac],
+                aux_cos_arr[valid_ac],
+                color="#D97706",
+                linewidth=1.7,
+                alpha=0.9,
+                label="JEPA Next-Latent Cosine Loss (1 - cos)",
+            )
+            ax2.set_ylabel("Cosine Loss (1 - cos)", color="#D97706")
+            ax2.tick_params(axis="y", labelcolor="#D97706")
+        if lines_aux:
+            ax.legend(lines_aux, [l.get_label() for l in lines_aux], loc="upper right", fontsize=8.5)
+        ax.set_title("Auxiliary Vision Loss (JEPA Cosine / Raycast / VICReg)")
+
+        # Panel [3, 1]: ViT Embedding e_t Mean Per-Feature Batch Std (Collapse Monitor)
+        ax = axes[3, 1]
+        valid_es = ~np.isnan(et_std_arr)
+        if np.any(valid_es):
+            ax.plot(
+                iters[valid_es],
+                et_std_arr[valid_es],
+                color="#7C3AED",
+                linewidth=1.9,
+                label="e_t Mean Per-Feature Batch Std",
+            )
+        ax.axhline(0.25, color="#10B981", linestyle="--", linewidth=1.0, alpha=0.75, label="VICReg Target Std (0.25)")
+        ax.axhline(0.02, color="#EF4444", linestyle=":", linewidth=1.0, alpha=0.75, label="Collapse Warning (~0.02)")
+        ax.set_title("ViT Embedding Spread: Mean Per-Feature Batch Std (e_t_std)")
+        ax.set_xlabel("Iteration")
+        ax.set_ylabel("Mean Feature Std Across Batch")
+        ax.grid(True, linestyle=":", alpha=0.45)
+        ax.legend(loc="upper right", fontsize=8.5)
 
     fig.suptitle("Phase 2 POMDP Multi-Car Racing — Shared GTrXL Transformer-PPO", fontsize=14, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.97])
@@ -365,9 +485,16 @@ def train(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed)
     device = resolve_device(args.device)
 
-    # Auto-assign separate checkpoint & plot folders per (track, num_cars) so
-    # earlier models are never overwritten unless explicitly specified.
-    default_tag = f"{args.track}_{args.num_cars}cars"
+    # Auto-assign separate checkpoint & plot folders per (track, num_cars, obs_mode, aux)
+    is_vision = args.obs_mode == "vision"
+    aux_suffix = ""
+    if is_vision:
+        aux_suffix = "_vision"
+        if args.aux_raycast:
+            aux_suffix += "_auxray"
+        if args.aux_next_latent:
+            aux_suffix += "_auxlat"
+    default_tag = f"{args.track}_{args.num_cars}cars{aux_suffix}"
     save_dir = Path(args.save_dir if args.save_dir is not None else f"checkpoints_race_{default_tag}")
     plot_dir = Path(args.plot_dir if args.plot_dir is not None else f"plots_race_{default_tag}")
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -377,14 +504,17 @@ def train(args: argparse.Namespace) -> None:
     torque_control = not args.velocity_control
     speed_mean = args.speed_mean if args.speed_mean is not None else (5.5 if torque_control else 3.8)
     speed_std = args.speed_std
+    action_repeat = args.action_repeat if args.action_repeat is not None else (2 if is_vision else 1)
+    target_kl = args.target_kl if args.target_kl is not None else (0.015 if is_vision else 0.010)
+
     if args.max_steps is not None:
         max_steps = args.max_steps
     elif args.track == "split_circuit":
-        max_steps = 2400
+        max_steps = 2400 // action_repeat
     elif args.track == "mega_circuit":
-        max_steps = 1600
+        max_steps = 1600 // action_repeat
     else:
-        max_steps = 800
+        max_steps = 800 // action_repeat
 
     env_kwargs = {
         "track": args.track,
@@ -409,17 +539,30 @@ def train(args: argparse.Namespace) -> None:
         "speed_mean": speed_mean,
         "speed_std": speed_std,
         "continue_on_crash": not args.stop_on_crash,
+        "obs_mode": args.obs_mode,
+        "image_size": args.image_size,
+        "action_repeat": action_repeat,
     }
     vec_env = VectorRaceEnv(num_races=args.num_races, env_kwargs=env_kwargs, seed=args.seed)
     num_agents = vec_env.num_agents
-    obs_dim = vec_env.obs_dim
+    obs_dim = args.vision_embed_dim if is_vision else vec_env.obs_dim
     act_dim = vec_env.act_dim
     gated = not args.no_gated
+    aux_raycast_dim = vec_env.n_rays if (is_vision and args.aux_raycast) else 0
+    use_aux_next_latent = bool(is_vision and args.aux_next_latent)
 
     config: Dict[str, Any] = {
         "phase": 2,
         "track": args.track,
         "num_cars": args.num_cars,
+        "obs_mode": args.obs_mode,
+        "image_size": args.image_size,
+        "action_repeat": action_repeat,
+        "vision_embed_dim": args.vision_embed_dim,
+        "detach_critic": bool(args.detach_critic),
+        "aux_raycast": bool(args.aux_raycast and is_vision),
+        "aux_raycast_dim": aux_raycast_dim,
+        "aux_next_latent": use_aux_next_latent,
         "n_rays": args.n_rays,
         "n_side_rays": vec_env.envs[0].n_side_rays,
         "ray_cutoff": args.ray_cutoff,
@@ -435,6 +578,7 @@ def train(args: argparse.Namespace) -> None:
         "n_layers": args.n_layers,
         "n_heads": args.n_heads,
         "gated": gated,
+        "gate_bias": args.gate_bias,
         "laps": args.laps,
         "start_mode": args.start_mode,
         "sensor_noise": sensor_noise,
@@ -444,11 +588,12 @@ def train(args: argparse.Namespace) -> None:
         "log_std_min": args.log_std_min,
         "vf_coef": args.vf_coef,
         "vf_clip_eps": args.vf_clip_eps,
+        "actor_init_gain": 0.10 if args.detach_critic else 0.01,
         "overtake_bonus": args.overtake_bonus,
         "overtaken_penalty": args.overtaken_penalty,
     }
 
-    model = TransformerActorCritic(
+    model = GTrXLActorCritic(
         obs_dim=obs_dim,
         act_dim=act_dim,
         ctx_len=args.ctx_len,
@@ -456,10 +601,35 @@ def train(args: argparse.Namespace) -> None:
         n_layers=args.n_layers,
         n_heads=args.n_heads,
         gated=gated,
+        gate_bias=args.gate_bias,
         log_std_min=args.log_std_min,
+        obs_mode=args.obs_mode,
+        image_size=args.image_size,
+        vision_embed_dim=args.vision_embed_dim,
+        detach_critic=args.detach_critic,
+        aux_raycast_dim=aux_raycast_dim,
+        aux_next_latent=use_aux_next_latent,
     ).to(device)
 
-    base_params = [p for n, p in model.named_parameters() if n != "actor_log_std"]
+    # Only optimize trainable parameters (excludes frozen EMA target_vit!)
+    # Split into 3 independent gradient-clipping groups so large ViT or Critic
+    # gradients can never shrink GTrXL + Actor gradients!
+    base_params = [
+        p for n, p in model.named_parameters() if n != "actor_log_std" and p.requires_grad
+    ]
+    critic_params = [
+        p for n, p in model.named_parameters() if n.startswith("critic.") and p.requires_grad
+    ]
+    vit_params = [
+        p for n, p in model.named_parameters() if n.startswith("vision_encoder.") and p.requires_grad
+    ]
+    gtrxl_actor_params = [
+        p
+        for n, p in model.named_parameters()
+        if (not n.startswith("critic."))
+        and (not n.startswith("vision_encoder."))
+        and p.requires_grad
+    ]
     optimizer = torch.optim.Adam(
         [
             {"params": base_params, "lr": args.lr, "lr_scale": 1.0},
@@ -536,27 +706,49 @@ def train(args: argparse.Namespace) -> None:
     )
     print(
         f" PPO Stability: reward_scale={args.reward_scale:.3f} (r/{1.0/args.reward_scale:.0f}) | "
-        f"vf_coef={args.vf_coef:.2f}, vf_clip={args.vf_clip_eps:.2f} | "
+        f"vf_coef={args.vf_coef:.2f}, vf_clip={args.vf_clip_eps:.2f}, detach_critic={args.detach_critic} (actor_gain={model.actor_init_gain:.2f}) | "
         f"log_std_min={args.log_std_min:.2f} (sigma>={np.exp(args.log_std_min):.3f}) | "
         f"lr={args.lr:.1e}->{'OFF' if args.no_lr_anneal else f'{args.lr*args.min_lr_ratio:.1e}'} | "
-        f"target_kl={args.target_kl:.3f} (per-mb 1.5x break)"
+        f"target_kl={target_kl:.3f} (per-mb 1.5x break)"
     )
-    print(
-        f" POMDP Split: True state = MuJoCo qpos({13 * args.num_cars})+qvel({12 * args.num_cars})+track | "
-        f"Obs({obs_dim}) = {args.n_rays} front + {vec_env.envs[0].n_side_rays} side noisy rays + is_car flags "
-        f"+ near/far lookahead + gap + lap% [NO vel/yaw_rate/steer]"
-    )
+    if is_vision:
+        aux_desc = []
+        if aux_raycast_dim > 0:
+            aux_desc.append(f"aux_raycast({aux_raycast_dim}d, w={args.aux_raycast_coef})")
+        if use_aux_next_latent:
+            aux_desc.append(f"JEPA aux_next_latent(cosine, w={args.aux_coef}, ema_tau={args.ema_tau})")
+        print(
+            f" Vision POMDP: RGB {args.image_size}x{args.image_size}x3 (action_repeat={action_repeat}, dt={vec_env.dt:.2f}s) -> "
+            f"HybridViT(embed={args.vision_embed_dim}, 8x8 tokens) -> GTrXL | Aux: {', '.join(aux_desc) if aux_desc else 'OFF (pure RL)'}"
+        )
+    else:
+        print(
+            f" POMDP Split: True state = MuJoCo qpos({13 * args.num_cars})+qvel({12 * args.num_cars})+track | "
+            f"Obs({obs_dim}) = {args.n_rays} front + {vec_env.envs[0].n_side_rays} side noisy rays + is_car flags "
+            f"+ near/far lookahead + gap + lap% [NO vel/yaw_rate/steer]"
+        )
     print(f" Checkpoints -> {save_dir.resolve()} | Plots -> {plot_dir.resolve()}")
-    print("=" * 124)
+    print("=" * 144)
     print(
         f"{'Iter':>9} | {'AgentStp':>9} | {'FPS':>5} | {'Return':>8} | "
         f"{'Fin%':>5} | {'Crsh%':>5} | {'Prog%':>5} | {'LapS':>5} | "
-        f"{'PLoss':>7} | {'VLoss':>6} | {'Ent':>5} | {'KL':>7} | {'G0/G1':>9} | {'ETA':>7}"
+        f"{'PLoss':>7} | {'VLoss':>6} | {'Ent':>5} | {'KL':>7} | {'G0/G1':>9}"
+        + (f" | {'AuxCos':>6} | {'eStd':>5}" if is_vision else "")
+        + f" | {'ETA':>7}"
     )
-    print("-" * 124)
+    print("-" * 144)
 
     ctx_buf = ContextWindowBuffer(num_agents, args.ctx_len, obs_dim, act_dim)
-    rollout_buf = SequenceRolloutBuffer(args.rollout_steps, num_agents, model.token_dim, act_dim)
+    if is_vision:
+        rollout_buf: Any = VisionSequenceRolloutBuffer(
+            args.rollout_steps,
+            num_agents,
+            image_size=args.image_size,
+            act_dim=act_dim,
+            ray_target_dim=aux_raycast_dim,
+        )
+    else:
+        rollout_buf = SequenceRolloutBuffer(args.rollout_steps, num_agents, model.token_dim, act_dim)
 
     obs = vec_env.reset()
     prev_action = np.zeros((num_agents, act_dim), dtype=np.float32)
@@ -582,7 +774,21 @@ def train(args: argparse.Namespace) -> None:
 
             # 1. Headless Self-Play Rollout Collection
             for _step in range(args.rollout_steps):
-                step_tokens = ctx_buf.push_token(obs, prev_action, prev_reward)
+                if is_vision:
+                    curr_frames_u8 = vec_env.last_frames_u8.copy()
+                    curr_rays_gt = (
+                        vec_env.last_raycast_obs[:, :aux_raycast_dim].copy()
+                        if aux_raycast_dim > 0
+                        else None
+                    )
+                    with torch.no_grad():
+                        frames_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
+                        e_t, _ = model.encode_vision(frames_t, return_attn=False)
+                        obs_feat = e_t.cpu().numpy().astype(np.float32)
+                    step_tokens = ctx_buf.push_token(obs_feat, prev_action, prev_reward)
+                else:
+                    step_tokens = ctx_buf.push_token(obs, prev_action, prev_reward)
+
                 tokens_t, dones_t = ctx_buf.get_tensors(device)
                 act_t, logp_t, val_t, _ = model.act(tokens_t, dones_t, deterministic=False)
 
@@ -603,11 +809,18 @@ def train(args: argparse.Namespace) -> None:
                 trunc_bootstrap = np.zeros((num_agents,), dtype=np.float32)
                 for a in range(num_agents):
                     if active_np[a] > 0.5 and trunc_np[a] and not term_np[a] and final_obs[a] is not None:
+                        if is_vision:
+                            with torch.no_grad():
+                                f_t = torch.as_tensor(final_obs[a][None, ...], dtype=torch.float32, device=device)
+                                fe_t, _ = model.encode_vision(f_t, return_attn=False)
+                                final_feat = fe_t[0].cpu().numpy().astype(np.float32)
+                        else:
+                            final_feat = final_obs[a]
                         trunc_bootstrap[a] = _compute_truncated_final_value(
                             model=model,
                             ctx_buf=ctx_buf,
                             env_idx=a,
-                            final_obs=final_obs[a],
+                            final_obs=final_feat,
                             action_clipped=clipped_actions[a],
                             reward=float(rewards_scaled[a]),
                             device=device,
@@ -615,17 +828,33 @@ def train(args: argparse.Namespace) -> None:
 
                 # Isolate both episode ends AND inactive post-DNF steps in the attention mask
                 ctx_buf.mark_step_done(done_np | (active_np < 0.5))
-                rollout_buf.add(
-                    tokens=step_tokens,
-                    actions=raw_actions,
-                    log_probs=log_probs_np,
-                    values=values_np,
-                    rewards=rewards_scaled,
-                    dones=done_np | (active_np < 0.5),
-                    terminateds=term_np,
-                    trunc_bootstrap_values=trunc_bootstrap,
-                    active_masks=active_np,
-                )
+                if is_vision:
+                    rollout_buf.add(
+                        frames_u8=curr_frames_u8,
+                        prev_action=prev_action,
+                        prev_reward=prev_reward,
+                        actions=raw_actions,
+                        log_probs=log_probs_np,
+                        values=values_np,
+                        rewards=rewards_scaled,
+                        dones=done_np | (active_np < 0.5),
+                        terminateds=term_np,
+                        trunc_bootstrap_values=trunc_bootstrap,
+                        active_masks=active_np,
+                        raycast_targets=curr_rays_gt,
+                    )
+                else:
+                    rollout_buf.add(
+                        tokens=step_tokens,
+                        actions=raw_actions,
+                        log_probs=log_probs_np,
+                        values=values_np,
+                        rewards=rewards_scaled,
+                        dones=done_np | (active_np < 0.5),
+                        terminateds=term_np,
+                        trunc_bootstrap_values=trunc_bootstrap,
+                        active_masks=active_np,
+                    )
 
                 car_ep_returns += rewards_np * active_np
                 for a in range(num_agents):
@@ -652,33 +881,65 @@ def train(args: argparse.Namespace) -> None:
                 total_agent_steps += int(np.sum(active_np > 0.5))
 
             # 2. Compute GAE
+            if is_vision:
+                with torch.no_grad():
+                    e_last, _ = model.encode_vision(
+                        torch.as_tensor(obs, dtype=torch.float32, device=device), return_attn=False
+                    )
+                    last_feat = e_last.cpu().numpy().astype(np.float32)
+            else:
+                last_feat = obs
             last_values = _compute_bootstrap_values(
-                model, ctx_buf, obs, prev_action, prev_reward, device
+                model, ctx_buf, last_feat, prev_action, prev_reward, device
             )
             rollout_buf.compute_gae(last_values, gamma=args.gamma, gae_lambda=args.gae_lambda)
 
             # CRITICAL KL-STABILITY FIX: Recompute baseline log_probs on the exact
             # length-K chunks at theta_old BEFORE any gradient step! This eliminates
-            # phantom chunk-boundary positional KL spikes (0.04-0.07) when entropy drops,
-            # so KL measures 100% pure weight-update drift (0.0000 on Epoch 0, Batch 0).
+            # phantom chunk-boundary positional KL spikes so KL measures 100% pure update drift.
             model.eval()
             with torch.no_grad():
                 n_chunks_env = args.rollout_steps // args.ctx_len
-                tok_chunks = np.ascontiguousarray(
-                    np.swapaxes(rollout_buf.tokens, 0, 1).reshape(num_agents * n_chunks_env, args.ctx_len, model.token_dim)
-                )
+                total_chunks = num_agents * n_chunks_env
                 done_chunks = np.ascontiguousarray(
-                    np.swapaxes(rollout_buf.dones, 0, 1).reshape(num_agents * n_chunks_env, args.ctx_len)
+                    np.swapaxes(rollout_buf.dones, 0, 1).reshape(total_chunks, args.ctx_len)
                 )
                 act_chunks = np.ascontiguousarray(
-                    np.swapaxes(rollout_buf.actions, 0, 1).reshape(num_agents * n_chunks_env, args.ctx_len, act_dim)
+                    np.swapaxes(rollout_buf.actions, 0, 1).reshape(total_chunks, args.ctx_len, act_dim)
                 )
-                ref_logp, _, _ = model.evaluate_sequences(
-                    torch.as_tensor(tok_chunks, dtype=torch.float32, device=device),
-                    torch.as_tensor(done_chunks, dtype=torch.float32, device=device),
-                    torch.as_tensor(act_chunks, dtype=torch.float32, device=device),
-                )
-                ref_logp_np = ref_logp.cpu().numpy().reshape(num_agents, args.rollout_steps)
+                if is_vision:
+                    frame_chunks = np.ascontiguousarray(
+                        np.swapaxes(rollout_buf.frames, 0, 1).reshape(
+                            total_chunks, args.ctx_len, 3, args.image_size, args.image_size
+                        )
+                    )
+                    ar_chunks = np.ascontiguousarray(
+                        np.swapaxes(rollout_buf.prev_ar, 0, 1).reshape(
+                            total_chunks, args.ctx_len, act_dim + 1
+                        )
+                    )
+                    ref_parts: List[np.ndarray] = []
+                    for c0 in range(0, total_chunks, args.minibatch_chunks):
+                        c1 = min(c0 + args.minibatch_chunks, total_chunks)
+                        f_mb = torch.as_tensor(frame_chunks[c0:c1], dtype=torch.float32, device=device) * (1.0 / 255.0)
+                        lp_c, _, _ = model.evaluate_vision_sequences(
+                            f_mb,
+                            torch.as_tensor(ar_chunks[c0:c1], dtype=torch.float32, device=device),
+                            torch.as_tensor(done_chunks[c0:c1], dtype=torch.float32, device=device),
+                            torch.as_tensor(act_chunks[c0:c1], dtype=torch.float32, device=device),
+                        )
+                        ref_parts.append(lp_c.cpu().numpy())
+                    ref_logp_np = np.concatenate(ref_parts, axis=0).reshape(num_agents, args.rollout_steps)
+                else:
+                    tok_chunks = np.ascontiguousarray(
+                        np.swapaxes(rollout_buf.tokens, 0, 1).reshape(total_chunks, args.ctx_len, model.token_dim)
+                    )
+                    ref_logp, _, _ = model.evaluate_sequences(
+                        torch.as_tensor(tok_chunks, dtype=torch.float32, device=device),
+                        torch.as_tensor(done_chunks, dtype=torch.float32, device=device),
+                        torch.as_tensor(act_chunks, dtype=torch.float32, device=device),
+                    )
+                    ref_logp_np = ref_logp.cpu().numpy().reshape(num_agents, args.rollout_steps)
                 rollout_buf.log_probs[:] = np.swapaxes(ref_logp_np, 0, 1)
 
             # 3. PPO Update: Linear LR/Entropy Anneal, Clipped Huber Critic,
@@ -692,11 +953,17 @@ def train(args: argparse.Namespace) -> None:
             curr_ent_coef = args.ent_coef if args.no_ent_anneal else (args.ent_coef * frac)
 
             model.train()
+            if model.target_vit is not None:
+                model.target_vit.eval()
             pg_losses: List[float] = []
             vf_losses: List[float] = []
+            aux_losses: List[float] = []
+            aux_cos_losses: List[float] = []
+            et_stds: List[float] = []
             entropies: List[float] = []
             approx_kls: List[float] = []
             block_grad_hist: List[List[float]] = [[] for _ in range(len(model.blocks))]
+            vit_grad_hist: List[float] = []
             total_grad_hist: List[float] = []
             kl_early_stopped = False
 
@@ -708,9 +975,17 @@ def train(args: argparse.Namespace) -> None:
                     if float(mask.sum().item()) < 4.0:
                         continue
 
-                    new_logp, entropy, new_values = model.evaluate_sequences(
-                        mb.tokens, mb.dones, mb.actions
-                    )
+                    e_seq: Optional[torch.Tensor] = None
+                    z_seq: Optional[torch.Tensor] = None
+                    if is_vision:
+                        # Always return (e_seq, z_seq) in vision mode for e_t_std collapse logging & aux heads
+                        new_logp, entropy, new_values, e_seq, z_seq = model.evaluate_vision_sequences(
+                            mb.frames, mb.prev_ar, mb.dones, mb.actions, return_latents=True
+                        )
+                    else:
+                        new_logp, entropy, new_values = model.evaluate_sequences(
+                            mb.tokens, mb.dones, mb.actions
+                        )
                     # Normalize advantages over ACTIVE transitions only
                     adv_mean = (mb.advantages * mask).sum() / mask_sum
                     adv_var = (((mb.advantages - adv_mean) ** 2) * mask).sum() / mask_sum
@@ -722,7 +997,7 @@ def train(args: argparse.Namespace) -> None:
                         kl = float(((((ratio - 1.0) - log_ratio) * mask).sum() / mask_sum).item())
 
                     # Per-minibatch KL guard: catches spikes BEFORE overwriting weights
-                    if args.target_kl > 0.0 and kl > 1.5 * args.target_kl:
+                    if target_kl > 0.0 and kl > 1.5 * target_kl:
                         approx_kls.append(kl)
                         epoch_kls.append(kl)
                         entropies.append(float(((entropy * mask).sum() / mask_sum).item()))
@@ -748,11 +1023,43 @@ def train(args: argparse.Namespace) -> None:
                     value_loss = (v_err * mask).sum() / mask_sum
                     entropy_mean = (entropy * mask).sum() / mask_sum
 
-                    loss = policy_loss + args.vf_coef * value_loss - curr_ent_coef * entropy_mean
+                    # Task 4 optional auxiliary CV supervision losses
+                    aux_loss_total = torch.tensor(0.0, device=device)
+                    aux_cos_val = 0.0
+                    if is_vision and aux_raycast_dim > 0 and e_seq is not None and mb.raycast_targets is not None:
+                        pred_rays = model.predict_aux_raycast(e_seq)
+                        ray_err = F.smooth_l1_loss(
+                            pred_rays, mb.raycast_targets, beta=0.1, reduction="none"
+                        ).mean(dim=-1)
+                        aux_ray_loss = (ray_err * mask).sum() / mask_sum
+                        aux_loss_total = aux_loss_total + args.aux_raycast_coef * aux_ray_loss
+
+                    if is_vision and use_aux_next_latent and e_seq is not None and z_seq is not None and e_seq.shape[1] > 1:
+                        # JEPA-style cosine prediction against frozen EMA target_vit(I_{t+1})
+                        pred_e_next = model.predict_aux_next_latent(z_seq[:, :-1, :], mb.actions[:, :-1, :])
+                        target_e_next = model.encode_target_vision(mb.frames[:, 1:, ...])
+                        valid_next = mask[:, :-1] * (1.0 - mb.dones[:, :-1]) * mask[:, 1:]
+                        valid_sum = valid_next.sum().clamp_min(1.0)
+                        cos_err = 1.0 - F.cosine_similarity(pred_e_next, target_e_next, dim=-1)
+                        aux_cos_loss = (cos_err * valid_next).sum() / valid_sum
+                        aux_cos_val = float(aux_cos_loss.item())
+                        aux_loss_total = aux_loss_total + args.aux_coef * aux_cos_loss
+
+                    if is_vision and e_seq is not None:
+                        e_active = e_seq[mask > 0.5]
+                        if e_active.shape[0] > 2:
+                            per_dim_std = torch.sqrt(e_active.var(dim=0, unbiased=False) + 1e-4)
+                            et_stds.append(float(per_dim_std.mean().detach().item()))
+                            # VICReg variance hinge prevents JEPA representation collapse (keeps e_t_std >= var_target)
+                            if use_aux_next_latent and args.var_reg_coef > 0.0:
+                                var_hinge = F.relu(args.var_target - per_dim_std).mean()
+                                aux_loss_total = aux_loss_total + args.var_reg_coef * var_hinge
+
+                    loss = policy_loss + args.vf_coef * value_loss - curr_ent_coef * entropy_mean + aux_loss_total
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
 
-                    # Record pre-clip L2 gradient norms flowing into each Transformer block
+                    # Record pre-clip L2 gradient norms flowing into each Transformer block (& ViT)
                     with torch.no_grad():
                         for b_idx, block in enumerate(model.blocks):
                             b_sq = 0.0
@@ -760,10 +1067,36 @@ def train(args: argparse.Namespace) -> None:
                                 if p.grad is not None:
                                     b_sq += float(p.grad.detach().pow(2).sum().item())
                             block_grad_hist[b_idx].append(float(np.sqrt(b_sq)))
+                        if model.vision_encoder is not None:
+                            v_sq = 0.0
+                            for p in model.vision_encoder.parameters():
+                                if p.grad is not None:
+                                    v_sq += float(p.grad.detach().pow(2).sum().item())
+                            vit_grad_hist.append(float(np.sqrt(v_sq)))
 
-                    total_gn = float(nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
+                    # Independent 3-group gradient clipping (ViT | GTrXL+Actor | Critic)
+                    # prevents large ViT or Critic grad norms from shrinking GTrXL/Actor!
+                    if is_vision or args.detach_critic:
+                        total_gn = float(
+                            nn.utils.clip_grad_norm_(gtrxl_actor_params, args.max_grad_norm).item()
+                        )
+                        if vit_params:
+                            nn.utils.clip_grad_norm_(vit_params, args.max_grad_norm)
+                        if critic_params:
+                            nn.utils.clip_grad_norm_(critic_params, args.max_grad_norm)
+                    else:
+                        total_gn = float(
+                            nn.utils.clip_grad_norm_(
+                                [p for p in model.parameters() if p.requires_grad],
+                                args.max_grad_norm,
+                            ).item()
+                        )
                     total_grad_hist.append(total_gn)
                     optimizer.step()
+
+                    # EMA update for JEPA target ViT once after every optimizer.step()
+                    if use_aux_next_latent:
+                        model.update_target_vit(tau=args.ema_tau)
 
                     # Keep underlying log_std parameter inside [log_std_min, log_std_max]
                     # so Adam momentum cannot push it below the clamp floor.
@@ -772,12 +1105,14 @@ def train(args: argparse.Namespace) -> None:
 
                     pg_losses.append(float(policy_loss.item()))
                     vf_losses.append(float(value_loss.item()))
+                    aux_losses.append(float(aux_loss_total.item()))
+                    aux_cos_losses.append(aux_cos_val)
                     entropies.append(float(entropy_mean.item()))
                     approx_kls.append(kl)
                     epoch_kls.append(kl)
 
                 if kl_early_stopped or (
-                    args.target_kl > 0.0 and epoch_kls and float(np.mean(epoch_kls)) > args.target_kl
+                    target_kl > 0.0 and epoch_kls and float(np.mean(epoch_kls)) > target_kl
                 ):
                     break
 
@@ -809,11 +1144,15 @@ def train(args: argparse.Namespace) -> None:
                 "mean_lap_sec": None if lap_sec is None else round(lap_sec, 2),
                 "policy_loss": round(float(np.mean(pg_losses)) if pg_losses else 0.0, 5),
                 "value_loss": round(float(np.mean(vf_losses)) if vf_losses else 0.0, 4),
+                "aux_loss": round(float(np.mean(aux_losses)) if aux_losses else 0.0, 4),
+                "aux_cosine_loss": round(float(np.mean(aux_cos_losses)) if aux_cos_losses else 0.0, 4),
+                "e_t_std": round(float(np.mean(et_stds)) if et_stds else 0.0, 4),
                 "entropy": round(float(np.mean(entropies)) if entropies else 0.0, 4),
                 "approx_kl": round(float(np.mean(approx_kls)) if approx_kls else 0.0, 5),
                 "block_grad_norms": mean_block_grads,
                 "grad_norm_block0": mean_block_grads[0] if len(mean_block_grads) > 0 else 0.0,
                 "grad_norm_block1": mean_block_grads[1] if len(mean_block_grads) > 1 else 0.0,
+                "grad_norm_vit": round(float(np.mean(vit_grad_hist)), 4) if vit_grad_hist else 0.0,
                 "grad_norm_total": mean_total_grad,
             }
             history.append(last_metrics)
@@ -866,6 +1205,11 @@ def train(args: argparse.Namespace) -> None:
                 g0 = last_metrics["grad_norm_block0"]
                 g1 = last_metrics["grad_norm_block1"]
                 g_str = f"{g0:4.2f}/{g1:4.2f}"
+                if is_vision:
+                    aux_disp = last_metrics["aux_cosine_loss"] if use_aux_next_latent else last_metrics["aux_loss"]
+                    aux_s = f" | {aux_disp:6.4f} | {last_metrics['e_t_std']:5.3f}"
+                else:
+                    aux_s = ""
                 print(
                     f"{iteration:4d}/{args.iterations:<4d} | "
                     f"{total_agent_steps:9,d} | "
@@ -879,7 +1223,7 @@ def train(args: argparse.Namespace) -> None:
                     f"{last_metrics['value_loss']:6.3f} | "
                     f"{last_metrics['entropy']:5.2f} | "
                     f"{last_metrics['approx_kl']:7.4f} | "
-                    f"{g_str:>9} | "
+                    f"{g_str:>9}{aux_s} | "
                     f"{_format_duration(eta_sec):>7}{star}",
                     flush=True,
                 )
@@ -887,6 +1231,7 @@ def train(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         print("\n[Interrupted] Saving latest race checkpoint, history, and reward plots...")
     finally:
+        vec_env.close()
         if current_iter >= start_iter:
             save_checkpoint(
                 save_dir / "latest_race_model.pt",
@@ -922,6 +1267,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-cars", type=int, default=4, help="Number of cars racing simultaneously per arena (>= 2).")
     parser.add_argument("--num-races", type=int, default=2, help="Parallel race arenas (total agents = num_races * num_cars).")
     parser.add_argument("--laps", type=int, default=1, help="Laps required to win 1st place.")
+    # Vision observation mode & auxiliary CV experiments
+    parser.add_argument("--obs-mode", type=str, default="raycast", choices=["raycast", "vision"], help="Observation mode: raycast (default baseline) or egocentric RGB vision.")
+    parser.add_argument("--image-size", type=int, default=64, choices=[64, 84], help="Square RGB camera resolution in vision mode (64 or 84).")
+    parser.add_argument("--action-repeat", type=int, default=None, help="Control repeats per rendered frame (default: 2 in vision mode, 1 in raycast mode).")
+    parser.add_argument("--vision-embed-dim", type=int, default=64, choices=[64, 128], help="HybridViTEncoder output embedding size e_t (64 or 128).")
+    parser.add_argument("--detach-critic", action="store_true", help="Detach temporal latent z_t into critic head so value spikes cannot scramble ViT/GTrXL.")
+    parser.add_argument("--aux-raycast", action="store_true", help="Task 4A: Auxiliary MLP head on e_t predicting ground-truth raycasts.")
+    parser.add_argument("--aux-raycast-coef", type=float, default=0.5, help="Weight for --aux-raycast loss (default: 0.5).")
+    parser.add_argument("--aux-next-latent", action="store_true", help="JEPA-style EMA target-ViT next-latent cosine loss (zero raycasts).")
+    parser.add_argument("--aux-coef", "--aux-next-latent-coef", dest="aux_coef", type=float, default=0.15, help="Weight for JEPA --aux-next-latent cosine loss (default: 0.15).")
+    parser.add_argument("--ema-tau", type=float, default=0.99, help="EMA momentum tau for JEPA target_vit update (default: 0.99).")
+    parser.add_argument("--var-reg-coef", type=float, default=0.05, help="VICReg variance-hinge weight on e_t to prevent JEPA collapse (default: 0.05).")
+    parser.add_argument("--var-target", type=float, default=0.25, help="Minimum per-dim batch std target for VICReg variance hinge (default: 0.25).")
     parser.add_argument("--n-rays", type=int, default=15)
     parser.add_argument("--ray-cutoff", type=float, default=8.0, help="Front sensor detection range in meters (default: 8.0).")
     parser.add_argument("--side-ray-cutoff", type=float, default=4.0, help="Side flank sensor detection range in meters (default: 4.0).")
@@ -952,6 +1310,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-layers", type=int, default=2)
     parser.add_argument("--n-heads", type=int, default=4)
     parser.add_argument("--no-gated", action="store_true")
+    parser.add_argument("--gate-bias", type=float, default=0.5, help="Initial GTrXL GRU gate bias (default: 0.5 => ~38% open at init).")
 
     # PPO hyperparameters
     parser.add_argument("--iterations", type=int, default=400)
@@ -985,7 +1344,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=5e-5, help="Initial Adam learning rate (linearly annealed by default).")
     parser.add_argument("--no-lr-anneal", action="store_true")
     parser.add_argument("--min-lr-ratio", type=float, default=0.1, help="Final LR fraction for linear decay (default: 0.1).")
-    parser.add_argument("--target-kl", type=float, default=0.010, help="Per-minibatch KL guard (breaks if kl > 1.5*target_kl).")
+    parser.add_argument("--target-kl", type=float, default=None, help="Per-minibatch KL guard (default: 0.015 in vision mode, 0.010 in raycast mode).")
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--reset-optimizer", action="store_true", help="Reset Adam state when resuming from a checkpoint.")
 

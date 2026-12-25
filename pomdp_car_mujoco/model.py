@@ -30,11 +30,14 @@ would leak velocity/position cues from a previous episode!
 
 from __future__ import annotations
 
+import copy
 from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch.distributions import Independent, Normal
+
+from .vision import HybridViTEncoder
 
 
 def build_causal_episode_mask(
@@ -110,7 +113,7 @@ class GRUGatingLayer(nn.Module):
     (``out ~= x``) and gradually opens its temporal memory as PPO trains.
     """
 
-    def __init__(self, d_model: int, gate_bias: float = 2.0) -> None:
+    def __init__(self, d_model: int, gate_bias: float = 0.5) -> None:
         super().__init__()
         self.w_r = nn.Linear(d_model, d_model, bias=False)
         self.u_r = nn.Linear(d_model, d_model, bias=False)
@@ -136,7 +139,7 @@ class PreLNTransformerBlock(nn.Module):
         n_heads: int,
         mlp_ratio: int = 2,
         gated: bool = True,
-        gate_bias: float = 2.0,
+        gate_bias: float = 0.5,
     ) -> None:
         super().__init__()
         self.gated = bool(gated)
@@ -222,19 +225,34 @@ class TransformerActorCritic(nn.Module):
         n_heads: int = 4,
         init_log_std: float = -0.5,
         gated: bool = True,
-        gate_bias: float = 2.0,
+        gate_bias: float = 0.5,
         log_std_min: float = LOG_STD_MIN,
         log_std_max: float = LOG_STD_MAX,
+        obs_mode: str = "raycast",
+        image_size: int = 64,
+        vision_embed_dim: int = 64,
+        vision_num_heads: int = 4,
+        vision_num_layers: int = 2,
+        vision_grid_size: int = 8,
+        detach_critic: bool = False,
+        aux_raycast_dim: int = 0,
+        aux_next_latent: bool = False,
+        actor_init_gain: Optional[float] = None,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(
                 f"d_model ({d_model}) must be divisible by n_heads ({n_heads})"
             )
+        if obs_mode not in ("raycast", "vision"):
+            raise ValueError(f"Unknown obs_mode '{obs_mode}'. Choose 'raycast' or 'vision'.")
 
-        self.obs_dim = int(obs_dim)
+        self.obs_mode = str(obs_mode)
+        self.image_size = int(image_size)
+        self.vision_embed_dim = int(vision_embed_dim)
+        self.obs_dim = int(vision_embed_dim if self.obs_mode == "vision" else obs_dim)
         self.act_dim = int(act_dim)
-        self.token_dim = self.obs_dim + self.act_dim + 1  # [o_t, a_{t-1}, r_{t-1}]
+        self.token_dim = self.obs_dim + self.act_dim + 1  # [o_t or e_t, a_{t-1}, r_{t-1}]
         self.ctx_len = int(ctx_len)
         self.d_model = int(d_model)
         self.n_layers = int(n_layers)
@@ -242,6 +260,28 @@ class TransformerActorCritic(nn.Module):
         self.gated = bool(gated)
         self.log_std_min = float(log_std_min)
         self.log_std_max = float(log_std_max)
+        self.detach_critic = bool(detach_critic)
+        self.aux_raycast_dim = int(aux_raycast_dim)
+        self.aux_next_latent = bool(aux_next_latent)
+
+        # Optional Hybrid ViT vision frontend (Conv stem -> 2-layer Pre-LN ViT)
+        self.vision_encoder: Optional[HybridViTEncoder] = None
+        self.target_vit: Optional[HybridViTEncoder] = None
+        if self.obs_mode == "vision":
+            self.vision_encoder = HybridViTEncoder(
+                in_channels=3,
+                image_size=self.image_size,
+                embed_dim=self.vision_embed_dim,
+                num_heads=vision_num_heads,
+                num_layers=vision_num_layers,
+                grid_size=vision_grid_size,
+            )
+            if self.aux_next_latent:
+                # JEPA-style EMA target encoder (frozen; updated via update_target_vit)
+                self.target_vit = copy.deepcopy(self.vision_encoder)
+                for p in self.target_vit.parameters():
+                    p.requires_grad_(False)
+                self.target_vit.eval()
 
         # Input projection + learned positional embeddings
         self.token_embed = nn.Linear(self.token_dim, d_model)
@@ -266,9 +306,37 @@ class TransformerActorCritic(nn.Module):
         self.actor_log_std = nn.Parameter(torch.full((act_dim,), float(init_log_std)))
         self.critic = nn.Linear(d_model, 1)
 
+        # Optional Task 4 auxiliary supervision heads
+        self.aux_raycast_head: Optional[nn.Module] = None
+        if self.aux_raycast_dim > 0:
+            self.aux_raycast_head = nn.Sequential(
+                nn.Linear(self.obs_dim, 64),
+                nn.GELU(),
+                nn.Linear(64, self.aux_raycast_dim),
+                nn.Sigmoid(),
+            )
+
+        self.aux_next_latent_head: Optional[nn.Module] = None
+        if self.aux_next_latent:
+            # JEPA predictor f_psi(z_t, a_t) -> pred_e_{t+1} with LayerNorm + GELU
+            self.aux_next_latent_head = nn.Sequential(
+                nn.Linear(d_model + act_dim, 128),
+                nn.LayerNorm(128),
+                nn.GELU(),
+                nn.Linear(128, self.obs_dim),
+            )
+
         # Clean PPO-friendly initialization for heads
+        # When detach_critic=True, critic gradients no longer flow into the trunk,
+        # so default actor_init_gain to 0.10 (10x stronger policy grads into GTrXL/ViT)
+        # while keeping raycast / shared-critic default at 0.01.
+        self.actor_init_gain = (
+            float(actor_init_gain)
+            if actor_init_gain is not None
+            else (0.10 if self.detach_critic else 0.01)
+        )
         _ortho_init(self.token_embed, gain=1.0)
-        _ortho_init(self.actor_mean, gain=0.01)
+        _ortho_init(self.actor_mean, gain=self.actor_init_gain)
         _ortho_init(self.critic, gain=1.0)
 
     def encode(
@@ -324,8 +392,20 @@ class TransformerActorCritic(nn.Module):
         log_std = torch.clamp(self.actor_log_std, self.log_std_min, self.log_std_max)
         std = torch.exp(log_std).expand_as(mean)
         dist = Independent(Normal(mean, std), 1)
-        values = self.critic(z).squeeze(-1)
+        # Optional critic-gradient isolation so value spikes never scramble ViT/GTrXL
+        z_critic = z.detach() if self.detach_critic else z
+        values = self.critic(z_critic).squeeze(-1)
         return dist, values
+
+    def encode_vision(
+        self,
+        frames: torch.Tensor,
+        return_attn: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Encode RGB frame batch ``[B, 3, H, W]`` into ``(e_t, vit_attn)``."""
+        if self.vision_encoder is None:
+            raise RuntimeError("encode_vision() called on a raycast-mode model.")
+        return self.vision_encoder(frames, return_attn=return_attn)
 
     def forward(
         self,
@@ -397,3 +477,78 @@ class TransformerActorCritic(nn.Module):
         log_probs = dist.log_prob(actions)  # [B, K]
         entropy = dist.entropy()            # [B, K]
         return log_probs, entropy, values
+
+    def evaluate_vision_sequences(
+        self,
+        frames: torch.Tensor,
+        prev_ar: torch.Tensor,
+        dones: torch.Tensor,
+        actions: torch.Tensor,
+        return_latents: bool = False,
+    ) -> Tuple[torch.Tensor, ...]:
+        """End-to-end ViT + GTrXL PPO evaluation on length-K frame chunks.
+
+        Args:
+            frames:  ``[B, K, 3, H, W]`` float32 in ``[0, 1]``
+            prev_ar: ``[B, K, act_dim + 1]`` concatenated ``[a_{t-1}, r_{t-1}]``
+            dones:   ``[B, K]`` episode-boundary flags
+            actions: ``[B, K, act_dim]`` sampled actions
+            return_latents: If True, also return ``(e_seq, z_seq)`` for aux losses.
+
+        Returns:
+            ``(log_probs, entropy, values)`` or ``(log_probs, entropy, values, e_seq, z_seq)``.
+        """
+        if self.vision_encoder is None:
+            raise RuntimeError("evaluate_vision_sequences() requires obs_mode='vision'.")
+        batch_size, seq_len, c, h, w = frames.shape
+        flat_frames = frames.reshape(batch_size * seq_len, c, h, w)
+        e_flat, _ = self.vision_encoder(flat_frames, return_attn=False)
+        e_seq = e_flat.reshape(batch_size, seq_len, self.vision_embed_dim)
+
+        tokens = torch.cat([e_seq, prev_ar], dim=-1)  # [B, K, vision_embed_dim + act_dim + 1]
+        z_seq, _ = self.encode(tokens, dones=dones, return_attn=False)
+        dist, values = self._dist_and_value_from_latent(z_seq)
+        log_probs = dist.log_prob(actions)
+        entropy = dist.entropy()
+        if return_latents:
+            return log_probs, entropy, values, e_seq, z_seq
+        return log_probs, entropy, values
+
+    def predict_aux_raycast(self, e_seq: torch.Tensor) -> torch.Tensor:
+        """Predict ground-truth normalized raycast vector from ViT embeddings ``e_t``."""
+        if self.aux_raycast_head is None:
+            raise RuntimeError("aux_raycast_head is not enabled on this model.")
+        return self.aux_raycast_head(e_seq)
+
+    def predict_aux_next_latent(
+        self, z_seq: torch.Tensor, actions: torch.Tensor
+    ) -> torch.Tensor:
+        """Predict next-step EMA ViT embedding ``e_{t+1}`` from ``(z_t, a_t.detach())``."""
+        if self.aux_next_latent_head is None:
+            raise RuntimeError("aux_next_latent_head is not enabled on this model.")
+        return self.aux_next_latent_head(torch.cat([z_seq, actions.detach()], dim=-1))
+
+    @torch.no_grad()
+    def encode_target_vision(self, frames: torch.Tensor) -> torch.Tensor:
+        """Encode frames ``[B, K, 3, H, W]`` or ``[B, 3, H, W]`` with frozen EMA ``target_vit``."""
+        if self.target_vit is None:
+            raise RuntimeError("target_vit is not enabled on this model.")
+        self.target_vit.eval()
+        if frames.ndim == 5:
+            b, k, c, h, w = frames.shape
+            e_flat, _ = self.target_vit(frames.reshape(b * k, c, h, w), return_attn=False)
+            return e_flat.reshape(b, k, self.vision_embed_dim)
+        e_t, _ = self.target_vit(frames, return_attn=False)
+        return e_t
+
+    @torch.no_grad()
+    def update_target_vit(self, tau: float = 0.99) -> None:
+        """Exponential moving average update: ``target <- tau * target + (1 - tau) * online``."""
+        if self.vision_encoder is None or self.target_vit is None:
+            return
+        for p_tgt, p_on in zip(self.target_vit.parameters(), self.vision_encoder.parameters()):
+            p_tgt.data.mul_(tau).add_(p_on.data, alpha=1.0 - tau)
+
+
+# Explicit alias matching the GTrXL naming convention
+GTrXLActorCritic = TransformerActorCritic

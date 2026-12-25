@@ -108,6 +108,9 @@ class MuJoCoRacePOMDP:
         motor_power_scale: float = 1.0,
         head_start_m: float = 0.0,
         continue_on_crash: bool = True,
+        obs_mode: str = "raycast",
+        image_size: int = 64,
+        action_repeat: int = 1,
     ) -> None:
         if num_cars < 2:
             raise ValueError(f"num_cars must be >= 2, got {num_cars}")
@@ -159,6 +162,12 @@ class MuJoCoRacePOMDP:
         self.stall_penalty = float(stall_penalty)
         self.torque_control = bool(torque_control)
         self.continue_on_crash = bool(continue_on_crash)
+        if obs_mode not in ("raycast", "vision"):
+            raise ValueError(f"Unknown obs_mode '{obs_mode}'. Choose 'raycast' or 'vision'.")
+        self.obs_mode = str(obs_mode)
+        self.image_size = int(image_size)
+        self.action_repeat = max(1, int(action_repeat))
+        self._renderer: Optional[mujoco.Renderer] = None
 
         default_spd = 5.5 if self.torque_control else 3.8
         self.speed_mean = float(speed_mean) if speed_mean is not None else default_spd
@@ -223,8 +232,14 @@ class MuJoCoRacePOMDP:
 
         self.target_race_dist = float(self.target_laps) * self.track_geom.total_length
         # 21 dist + 21 is_car + 2 near + 2 far + gap + lap_prog = 48 dims (invariant to N!)
-        self.obs_dim = 2 * self.n_rays + 6
+        self.raycast_obs_dim = 2 * self.n_rays + 6
+        self.obs_dim = self.raycast_obs_dim
         self.act_dim = 2
+        self.ego_cam_names: List[str] = [f"{prefix}_ego_cam" for prefix in self.car_prefixes]
+        if self.obs_mode == "vision":
+            self._renderer = mujoco.Renderer(
+                self.model, height=self.image_size, width=self.image_size
+            )
 
         # Cache per-car MuJoCo IDs & qpos/qvel addresses
         self.floor_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
@@ -290,8 +305,19 @@ class MuJoCoRacePOMDP:
         self.prev_actions = np.zeros((self.num_cars, 2), dtype=np.float32)
         self.last_raw_rays = np.tile(self.ray_cutoffs[None, :], (self.num_cars, 1))
         self.last_hit_is_car = np.zeros((self.num_cars, self.n_rays), dtype=np.float32)
+        self.last_raycast_obs = np.zeros((self.num_cars, self.raycast_obs_dim), dtype=np.float32)
+        self.last_min_wall_dist = np.full((self.num_cars,), self.ray_cutoff, dtype=np.float32)
+        self.last_frames_u8 = np.zeros(
+            (self.num_cars, 3, self.image_size, self.image_size), dtype=np.uint8
+        )
 
         self.reset()
+
+    def close(self) -> None:
+        """Release offscreen MuJoCo renderer resources if allocated."""
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
 
     def _apply_car_speeds(self) -> None:
         """Apply ``self.car_max_speeds`` to each car's aero drag or velocity actuator."""
@@ -325,8 +351,8 @@ class MuJoCoRacePOMDP:
 
     @property
     def dt(self) -> float:
-        """Wall-clock simulation time per policy step (0.05 s at 20 Hz)."""
-        return float(self.model.opt.timestep) * self.frame_skip
+        """Wall-clock simulation time per policy step (0.05 s * action_repeat)."""
+        return float(self.model.opt.timestep) * self.frame_skip * self.action_repeat
 
     def _get_car_pose_2d(self, car_idx: int) -> Tuple[float, float, float]:
         qadr = self.free_qpos_adrs[car_idx]
@@ -433,7 +459,40 @@ class MuJoCoRacePOMDP:
             obs[i, 2 * n + 4] = gap
             obs[i, 2 * n + 5] = lap_frac
 
+            wall_mask = is_car < 0.5
+            self.last_min_wall_dist[i] = (
+                float(np.min(raw_dists[wall_mask]))
+                if np.any(wall_mask)
+                else float(self.ray_cutoff)
+            )
+
+        self.last_raycast_obs = obs
         return obs
+
+    def _render_vision_all(self) -> np.ndarray:
+        """Render front-facing egocentric RGB frames ``[N, 3, H, W]`` normalized to ``[0, 1]``."""
+        if self._renderer is None:
+            self._renderer = mujoco.Renderer(
+                self.model, height=self.image_size, width=self.image_size
+            )
+        frames_u8 = np.zeros(
+            (self.num_cars, 3, self.image_size, self.image_size), dtype=np.uint8
+        )
+        for i in range(self.num_cars):
+            if not self.alive[i]:
+                continue
+            self._renderer.update_scene(self.data, camera=self.ego_cam_names[i])
+            rgb_hwc = self._renderer.render()  # [H, W, 3] uint8
+            frames_u8[i] = np.transpose(rgb_hwc, (2, 0, 1))  # -> [3, H, W]
+        self.last_frames_u8 = frames_u8
+        return frames_u8.astype(np.float32) * (1.0 / 255.0)
+
+    def _get_mode_obs(self) -> np.ndarray:
+        """Return raycast vector ``[N, 48]`` or egocentric RGB ``[N, 3, H, W]`` per ``obs_mode``."""
+        ray_obs = self._get_obs_all()
+        if self.obs_mode == "vision":
+            return self._render_vision_all()
+        return ray_obs
 
     def get_true_state(self) -> Dict[str, Any]:
         """Return FULL underlying Markov state for all N cars (telemetry only!)."""
@@ -642,7 +701,7 @@ class MuJoCoRacePOMDP:
         self.last_overtake_step.fill(-9999)
         self.clean_overtakes = 0
 
-        obs = self._get_obs_all()
+        obs = self._get_mode_obs()
         info = {
             "winner": None,
             "winner_idx": None,
@@ -652,6 +711,8 @@ class MuJoCoRacePOMDP:
             "race_over": False,
             "active_mask": np.ones(self.num_cars, dtype=np.float32),
             "step_count": 0,
+            "raycast_obs": self.last_raycast_obs.copy(),
+            "min_wall_dist": self.last_min_wall_dist.copy(),
             "true_state": self.get_true_state(),
         }
         return obs, info
@@ -681,7 +742,8 @@ class MuJoCoRacePOMDP:
 
         wall_crashed = [False] * self.num_cars
         car_collided = [False] * self.num_cars
-        for _ in range(self.frame_skip):
+        total_substeps = self.frame_skip * self.action_repeat
+        for _ in range(total_substeps):
             if self.torque_control:
                 for i in range(self.num_cars):
                     bid = self.chassis_body_ids[i]
@@ -738,7 +800,7 @@ class MuJoCoRacePOMDP:
             delta_s[i] = ds
             self.race_progress[i] += ds
 
-        obs = self._get_obs_all()
+        obs = self._get_mode_obs()
         true_state = self.get_true_state()
 
         any_wall = any(wall_crashed)
@@ -885,6 +947,8 @@ class MuJoCoRacePOMDP:
             "progress_m": self.race_progress.copy(),
             "overtakes": step_overtakes,
             "clean_overtakes": self.clean_overtakes,
+            "raycast_obs": self.last_raycast_obs.copy(),
+            "min_wall_dist": self.last_min_wall_dist.copy(),
             "true_state": true_state,
         }
         return obs, rewards, terminated, truncated, info

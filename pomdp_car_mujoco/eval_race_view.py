@@ -68,7 +68,7 @@ def _render_race_rays(
         if not env.alive[car_idx]:
             continue
         rays_m = env.last_raw_rays[car_idx]
-        is_car = obs[car_idx, n : 2 * n]
+        is_car = env.last_hit_is_car[car_idx]
         for k, sid in enumerate(env.ray_site_ids[car_idx]):
             if scn.ngeom + 2 > scn.maxgeom:
                 break
@@ -124,7 +124,7 @@ def _format_race_telemetry(
     for rank, i in enumerate(order, start=1):
         c = true_state["cars"][i]
         min_r = float(np.min(env.last_raw_rays[i]))
-        sees_opp = int(np.sum(obs[i, n : 2 * n] > 0.5))
+        sees_opp = int(np.sum(env.last_hit_is_car[i] > 0.5))
         if env.num_cars <= 2:
             parts.append(
                 f"{env.car_names[i]}[prog={c['progress_pct']:5.1f}% spd={c['forward_speed']:+4.2f}m/s "
@@ -177,6 +177,9 @@ def run_race_eval(args: argparse.Namespace) -> None:
         default_speed = 5.5 if torque_control else 3.8
         reward_scale = 0.05
         blue_reward_scale = 0.05
+        obs_mode = "raycast"
+        image_size = 64
+        action_repeat = 1
         print("=" * 112)
         print(
             f" PHASE 2 {num_cars}-CAR RACE SMOKE TEST — Track={track} | "
@@ -209,6 +212,9 @@ def run_race_eval(args: argparse.Namespace) -> None:
         )
         default_speed = float(cfg.get("max_speed", 5.5 if torque_control else 3.8))
         reward_scale = float(cfg.get("reward_scale", 1.0))
+        obs_mode = str(cfg.get("obs_mode", "raycast"))
+        image_size = int(cfg.get("image_size", 64))
+        action_repeat = int(cfg.get("action_repeat", 1))
         laps = args.laps if args.laps_override else int(cfg.get("laps", 1))
         if args.blue_checkpoint:
             blue_model, blue_cfg = _load_policy(Path(args.blue_checkpoint), device)
@@ -271,6 +277,9 @@ def run_race_eval(args: argparse.Namespace) -> None:
         "motor_power_scale": args.motor_power,
         "head_start_m": args.head_start,
         "continue_on_crash": not args.stop_on_crash,
+        "obs_mode": obs_mode,
+        "image_size": image_size,
+        "action_repeat": action_repeat,
     }
     if side_angles is not None:
         env_kwargs["side_ray_angles_deg"] = side_angles
@@ -297,7 +306,8 @@ def run_race_eval(args: argparse.Namespace) -> None:
         f"grip={args.grip:.2f}x | motor={args.motor_power:.2f}x"
     )
 
-    ctx_buf = ContextWindowBuffer(num_envs=num_cars, ctx_len=ctx_len, obs_dim=env.obs_dim, act_dim=env.act_dim)
+    ctx_obs_dim = red_model.obs_dim if red_model is not None else env.obs_dim
+    ctx_buf = ContextWindowBuffer(num_envs=num_cars, ctx_len=ctx_len, obs_dim=ctx_obs_dim, act_dim=env.act_dim)
     reset_requested = threading.Event()
 
     def _on_key(keycode: int) -> None:
@@ -371,7 +381,14 @@ def run_race_eval(args: argparse.Namespace) -> None:
                     actions = np.tile(np.array([[0.65, 0.05]], dtype=np.float32), (num_cars, 1))
                 else:
                     assert red_model is not None and blue_model is not None
-                    ctx_buf.push_token(obs, prev_action, prev_reward)
+                    if obs_mode == "vision":
+                        with torch.no_grad():
+                            f_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
+                            e_t, _ = red_model.encode_vision(f_t, return_attn=False)
+                            obs_in = e_t.cpu().numpy().astype(np.float32)
+                    else:
+                        obs_in = obs
+                    ctx_buf.push_token(obs_in, prev_action, prev_reward)
                     tokens_t, dones_t = ctx_buf.get_tensors(device)
                     if red_model is blue_model:
                         act_t, _, _, _ = red_model.act(
