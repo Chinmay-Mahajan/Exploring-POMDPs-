@@ -74,14 +74,16 @@ def _collect_geom_targets(
     v_max: float = 8.0,
     w_max: float = 4.0,
 ) -> np.ndarray:
-    """Collect privileged ``[target_rays (num_rays,), v/v_max, w/w_max]`` during training ONLY.
+    """Collect privileged ``[rays (21), v/v_max, w/w_max, nearest_wall/ray_cutoff]`` during training ONLY.
 
-    Uses exact noiseless ground-truth ray distances normalized to ``[0, 1]`` by
-    each ray's cutoff distance, concatenated with normalized forward linear
-    velocity ``v / v_max`` and yaw angular velocity ``w / w_max``.
+    Layout (24 dims when ``num_rays = 21``):
+      - ``[0 : num_rays]``   : exact noiseless ray distances normalized to ``[0, 1]`` by ray_cutoffs
+      - ``[num_rays]``       : ``v / v_max`` (forward linear speed)
+      - ``[num_rays + 1]``   : ``w / w_max`` (yaw angular velocity)
+      - ``[num_rays + 2]``   : ``nearest_wall / ray_cutoff`` (direct 24th target matching probe!)
     """
     n_rays = vec_env.n_rays
-    out = np.zeros((vec_env.num_agents, n_rays + 2), dtype=np.float32)
+    out = np.zeros((vec_env.num_agents, n_rays + 3), dtype=np.float32)
     n_cars = vec_env.num_cars
     inv_v = 1.0 / max(float(v_max), 1e-6)
     inv_w = 1.0 / max(float(w_max), 1e-6)
@@ -89,6 +91,7 @@ def _collect_geom_targets(
     for r, env in enumerate(vec_env.envs):
         base = r * n_cars
         cutoffs = env.ray_cutoffs
+        inv_wall_cut = 1.0 / max(float(env.ray_cutoff), 1e-6)
         for i in range(n_cars):
             if not env.alive[i]:
                 continue
@@ -99,10 +102,12 @@ def _collect_geom_targets(
             vy = float(env.data.qvel[vadr + 1])
             wz = float(env.data.qvel[vadr + 5])
             fwd_v = vx * math.cos(yaw) + vy * math.sin(yaw)
+            nearest_wall_norm = float(np.clip(env.last_min_wall_dist[i] * inv_wall_cut, 0.0, 1.0))
 
             out[base + i, :n_rays] = rays_norm
             out[base + i, n_rays] = float(np.clip(fwd_v * inv_v, -1.5, 1.5))
             out[base + i, n_rays + 1] = float(np.clip(wz * inv_w, -2.0, 2.0))
+            out[base + i, n_rays + 2] = nearest_wall_norm
     return out
 
 
@@ -309,7 +314,8 @@ def train(args: argparse.Namespace) -> None:
     vec_env = VectorRaceEnv(num_races=args.num_races, env_kwargs=env_kwargs, seed=args.seed)
     num_agents = vec_env.num_agents
     num_rays = vec_env.n_rays  # 15 front + 6 side = 21 rays
-    aux_geom_dim = num_rays + 2  # [rays (21), v/v_max, w/w_max] = 23
+    aux_geom_dim = num_rays + 3  # [rays (21), v/v_max, w/w_max, nearest_wall/ray_cutoff] = 24
+    use_sobel = not args.no_sobel
     obs_dim = args.vision_embed_dim
     act_dim = vec_env.act_dim
 
@@ -319,6 +325,7 @@ def train(args: argparse.Namespace) -> None:
         "track": args.track,
         "num_cars": args.num_cars,
         "obs_mode": "vision",
+        "use_sobel": use_sobel,
         "image_size": args.image_size,
         "image_width": args.image_size,
         "vision_pano": False,
@@ -384,6 +391,7 @@ def train(args: argparse.Namespace) -> None:
         aux_raycast_dim=0,
         aux_next_latent=use_jepa,
         aux_geom_dim=aux_geom_dim,
+        use_sobel=use_sobel,
     ).to(device)
 
     # 3 independent grad-clipping groups (ViT | GTrXL+Actor+AuxGeom | Critic)
@@ -442,16 +450,17 @@ def train(args: argparse.Namespace) -> None:
     print("=" * 166)
     print(f" PURE-VISION GTrXL-PPO + MINIMAL LINEAR GEOMETRY HEAD ({args.track}, {args.num_cars} Cars)")
     print("=" * 166)
+    cam_tag = "Sobel[Gx,Gy,|G|]" if use_sobel else "RGB"
     print(
         f" Track: {args.track} ({vec_env.track_length:.1f} m) | Races: {args.num_races}x{args.num_cars}={num_agents} agents | "
-        f"Obs: RGB {args.image_size}x{args.image_size} (rep={action_repeat}, dt={vec_env.dt:.2f}s) | ZERO raycasts at eval"
+        f"Obs: {cam_tag} {args.image_size}x{args.image_size} (rep={action_repeat}, dt={vec_env.dt:.2f}s) | ZERO raycasts at eval"
     )
     print(
         f" Model: HybridViT({args.vision_embed_dim}) -> GTrXL(L={args.n_layers}, d={args.d_model}, K={args.ctx_len}) | "
         f"Total Params: {n_params:,} | aux_geom_head: Linear({args.d_model}->{aux_geom_dim}) [{n_aux_params:,} params]"
     )
     print(
-        f" Aux Losses: aux_geom MSE(w={args.aux_geom_coef:.2f}, rays={num_rays}+vw=2, v_max={args.v_max}, w_max={args.w_max}) | "
+        f" Aux Losses: aux_geom MSE(w={args.aux_geom_coef:.2f}, rays={num_rays}+vw=2+nearest_wall=1, side_w={args.side_ray_weight:.1f}) | "
         f"JEPA={'ON (w=' + str(args.aux_coef) + ', var_reg=' + str(args.var_reg_coef) + ')' if use_jepa else 'OFF'}"
     )
     print(
@@ -659,6 +668,8 @@ def train(args: argparse.Namespace) -> None:
             block_grad_hist: List[List[float]] = [[] for _ in range(len(model.blocks))]
             vit_grad_hist: List[float] = []
             kl_early_stopped = False
+            kl_rolled_back = False
+            last_safe_sd: Optional[Dict[str, torch.Tensor]] = None
 
             for _epoch in range(args.ppo_epochs):
                 for mb in rollout_buf.iter_minibatches(args.ctx_len, args.minibatch_chunks, device):
@@ -681,10 +692,13 @@ def train(args: argparse.Namespace) -> None:
                         cf = float((((torch.abs(ratio - 1.0) > args.clip_eps).float() * mask).sum() / mask_sum).item())
                     max_minibatch_kl = max(max_minibatch_kl, kl)
 
-                    # Guardrail 1: Strict per-minibatch KL early stop (kl > target_kl)
+                    # Guardrail 1: Strict per-minibatch KL early stop + rollback if kl > 2*target_kl (0.020)
                     if args.target_kl > 0.0 and kl > args.target_kl:
                         approx_kls.append(kl)
                         clipfracs.append(cf)
+                        if kl > args.kl_rollback_mult * args.target_kl and last_safe_sd is not None:
+                            model.load_state_dict(last_safe_sd)
+                            kl_rolled_back = True
                         kl_early_stopped = True
                         break
 
@@ -726,13 +740,20 @@ def train(args: argparse.Namespace) -> None:
                             jepa_loss = jepa_loss + args.var_reg_coef * F.relu(args.var_target - per_dim_std).mean()
 
                     # Minimal Linear Geometry Head MSE loss on post-GTrXL z_t (active frames only!)
-                    pred_geom = model.predict_aux_geom(z_seq)  # [B, K, num_rays + 2]
+                    # Targets (24d): [15 front rays, 6 side rays, v/v_max, w/w_max, nearest_wall/ray_cutoff]
+                    pred_geom = model.predict_aux_geom(z_seq)  # [B, K, num_rays + 3]
                     sq_err = (pred_geom - mb.geom_targets).pow(2)
-                    geom_mse_step = sq_err.mean(dim=-1)  # [B, K]
+                    # Per-target weights (optionally up-weight side rays, v/w, and nearest_wall)
+                    geom_w = torch.ones(aux_geom_dim, device=device, dtype=sq_err.dtype)
+                    n_front = vec_env.n_front_rays
+                    geom_w[n_front:num_rays] = float(args.side_ray_weight)
+                    geom_w[num_rays : num_rays + 2] = 2.0
+                    geom_w[num_rays + 2] = 2.0
+                    geom_mse_step = (sq_err * geom_w).sum(dim=-1) / geom_w.sum()  # [B, K]
                     loss_aux_geom = (geom_mse_step * mask).sum() / mask_sum
                     with torch.no_grad():
                         rays_mse = float(((sq_err[..., :num_rays].mean(dim=-1) * mask).sum() / mask_sum).item())
-                        vw_mse = float(((sq_err[..., num_rays:].mean(dim=-1) * mask).sum() / mask_sum).item())
+                        vw_mse = float(((sq_err[..., num_rays : num_rays + 2].mean(dim=-1) * mask).sum() / mask_sum).item())
 
                     total_loss = ppo_loss + jepa_loss + args.aux_geom_coef * loss_aux_geom
                     optimizer.zero_grad(set_to_none=True)
@@ -745,6 +766,10 @@ def train(args: argparse.Namespace) -> None:
                         if model.vision_encoder is not None:
                             v_sq = sum(float(p.grad.detach().pow(2).sum().item()) for p in model.vision_encoder.parameters() if p.grad is not None)
                             vit_grad_hist.append(v_sq ** 0.5)
+
+                    # Snapshot safe pre-step weights (~1.6 MB) so an oversized step can be rolled back
+                    if args.target_kl > 0.0 and args.kl_rollback_mult > 0.0:
+                        last_safe_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
                     nn.utils.clip_grad_norm_(gtrxl_actor_params, args.max_grad_norm)
                     if vit_params:
@@ -809,6 +834,7 @@ def train(args: argparse.Namespace) -> None:
                 "entropy": float(np.mean(entropies)) if entropies else 0.0,
                 "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
                 "max_minibatch_kl": float(max_minibatch_kl),
+                "kl_rolled_back": bool(kl_rolled_back),
                 "clipfrac": float(np.mean(clipfracs)) if clipfracs else 0.0,
                 "throttle_std": throttle_std,
                 "steer_std": steer_std,
@@ -844,7 +870,7 @@ def train(args: argparse.Namespace) -> None:
             cr_s = f"{100.0 * crsh_rate:4.0f}%" if crsh_rate is not None else f"{'n/a':>5}"
             pr_s = f"{prog_pct:4.0f}%" if prog_pct is not None else f"{'n/a':>5}"
             g_str = f"{last_metrics['grad_norm_block0']:.2f}/{last_metrics['grad_norm_block1']:.2f}"
-            star = " *BEST" if saved_best else ""
+            star = (" *BEST" if saved_best else "") + (" [RB]" if kl_rolled_back else "")
             print(
                 f"{iteration:4d}/{args.iterations:<4d} | {total_agent_steps:9,d} | {fps:4.0f} | {ret_s} | "
                 f"{fin_s} | {cr_s} | {pr_s} | "
@@ -885,6 +911,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--speed-std", type=float, default=0.75)
 
     # Vision & privileged geometry target scaling
+    p.add_argument("--no-sobel", action="store_true", help="Use raw RGB instead of 3-channel Sobel [Gx, Gy, |G|] edge frontend.")
     p.add_argument("--image-size", type=int, default=64)
     p.add_argument("--action-repeat", type=int, default=2)
     p.add_argument("--vision-embed-dim", type=int, default=64)
@@ -895,7 +922,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--w-max", type=float, default=4.0, help="Normalization scale w_max (rad/s) for target yaw rate.")
 
     # Auxiliary losses
-    p.add_argument("--aux-geom-coef", type=float, default=0.2, help="Weight on linear z_t -> [rays, v, w] MSE loss.")
+    p.add_argument("--aux-geom-coef", type=float, default=0.2, help="Weight on linear z_t -> [rays, v, w, nearest_wall] MSE loss.")
+    p.add_argument("--side-ray-weight", type=float, default=2.0, help="Relative MSE weight on the 6 side-wall flank rays in aux_geom loss.")
     p.add_argument("--no-aux-next-latent", action="store_true", help="Disable JEPA EMA next-latent cosine loss.")
     p.add_argument("--aux-coef", type=float, default=0.15, help="Weight on JEPA cosine loss.")
     p.add_argument("--ema-tau", type=float, default=0.99)
@@ -936,9 +964,10 @@ def parse_args() -> argparse.Namespace:
 
     # Optimization guardrails from spec
     p.add_argument("--target-kl", type=float, default=0.010, help="Strict per-minibatch KL early stop threshold.")
-    p.add_argument("--lr", type=float, default=5e-5, help="Initial learning rate.")
-    p.add_argument("--lr-end", type=float, default=1e-5, help="Final learning rate after decay.")
-    p.add_argument("--lr-decay-start", type=int, default=150, help="Iteration at which LR decay begins.")
+    p.add_argument("--kl-rollback-mult", type=float, default=2.0, help="Roll back previous step if minibatch KL exceeds mult * target_kl (default 0.020).")
+    p.add_argument("--lr", type=float, default=2.5e-5, help="Initial learning rate.")
+    p.add_argument("--lr-end", type=float, default=5e-6, help="Final learning rate after decay.")
+    p.add_argument("--lr-decay-start", type=int, default=80, help="Iteration at which LR decay begins.")
     p.add_argument("--lr-decay-type", type=str, default="cosine", choices=["cosine", "linear", "none"])
 
     p.add_argument("--resume", type=str, default=None)

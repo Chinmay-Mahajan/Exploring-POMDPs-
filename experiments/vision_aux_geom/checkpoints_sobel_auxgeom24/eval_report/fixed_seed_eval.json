@@ -1,0 +1,131 @@
+{
+  "checkpoint": "experiments/vision_aux_geom/checkpoints_sobel_auxgeom24/best_race_model.pt",
+  "use_sobel": true,
+  "tracks": {
+    "grand_prix": {
+      "track": "grand_prix",
+      "wall_scheme": "original",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 95.0,
+      "crash_rate_pct": 7.5,
+      "mean_progress_pct": 91.3,
+      "max_progress_pct": 98.3,
+      "mean_win_lap_sec": 17.49,
+      "mean_return": 243.64
+    },
+    "split_circuit": {
+      "track": "split_circuit",
+      "wall_scheme": "original",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 0.0,
+      "crash_rate_pct": 92.5,
+      "mean_progress_pct": 39.3,
+      "max_progress_pct": 44.0,
+      "mean_win_lap_sec": null,
+      "mean_return": 175.52
+    },
+    "oval": {
+      "track": "oval",
+      "wall_scheme": "original",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 100.0,
+      "crash_rate_pct": 0.0,
+      "mean_progress_pct": 93.9,
+      "max_progress_pct": 100.3,
+      "mean_win_lap_sec": 16.11,
+      "mean_return": 244.01
+    },
+    "mega_circuit": {
+      "track": "mega_circuit",
+      "wall_scheme": "original",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 0.0,
+      "crash_rate_pct": 47.5,
+      "mean_progress_pct": 67.3,
+      "max_progress_pct": 69.5,
+      "mean_win_lap_sec": null,
+      "mean_return": 289.09
+    }
+  },
+  "wall_color_ood": {
+    "both_red_white": {
+      "track": "grand_prix",
+      "wall_scheme": "both_red_white",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 0.0,
+      "crash_rate_pct": 55.0,
+      "mean_progress_pct": -0.6,
+      "max_progress_pct": 0.5,
+      "mean_win_lap_sec": null,
+      "mean_return": -75.98
+    },
+    "monochrome": {
+      "track": "grand_prix",
+      "wall_scheme": "monochrome",
+      "num_cars": 2,
+      "num_seeds": 20,
+      "finish_rate_pct": 95.0,
+      "crash_rate_pct": 12.5,
+      "mean_progress_pct": 89.7,
+      "max_progress_pct": 98.4,
+      "mean_win_lap_sec": 17.48,
+      "mean_return": 233.93
+    }
+  },
+  "probes": {
+    "use_sobel": true,
+    "n_samples": 2000,
+    "r2_speed_vit_e": 0.4231,
+    "r2_speed_gtrxl_z": 0.5891,
+    "r2_wall_vit_e": 0.2503,
+    "r2_wall_gtrxl_z": 0.3724,
+    "direct_mean_21_ray_r2": 0.279,
+    "targets": {
+      "v (linear speed)": {
+        "direct_r2": 0.014,
+        "z_t_r2": 0.5891,
+        "e_t_r2": 0.4231
+      },
+      "w (yaw rate)": {
+        "direct_r2": 0.2944,
+        "z_t_r2": 0.4816,
+        "e_t_r2": 0.1412
+      },
+      "nearest_wall": {
+        "direct_r2": -1.5418,
+        "z_t_r2": 0.3724,
+        "e_t_r2": 0.2503
+      },
+      "ray_front (0d)": {
+        "direct_r2": 0.1182,
+        "z_t_r2": 0.4549,
+        "e_t_r2": 0.4941
+      },
+      "ray_right (-60d)": {
+        "direct_r2": -0.0716,
+        "z_t_r2": 0.1481,
+        "e_t_r2": 0.2013
+      },
+      "ray_left (+60d)": {
+        "direct_r2": 0.3854,
+        "z_t_r2": 0.8067,
+        "e_t_r2": 0.6421
+      },
+      "side_right (-90d)": {
+        "direct_r2": 0.4816,
+        "z_t_r2": 0.6601,
+        "e_t_r2": 0.5378
+      },
+      "side_left (+90d)": {
+        "direct_r2": 0.5467,
+        "z_t_r2": 0.7783,
+        "e_t_r2": 0.6679
+      }
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "use_sobel": true,
+  "n_samples": 2000,
+  "r2_speed_vit_e": 0.4231,
+  "r2_speed_gtrxl_z": 0.5891,
+  "r2_wall_vit_e": 0.2503,
+  "r2_wall_gtrxl_z": 0.3724,
+  "direct_mean_21_ray_r2": 0.279,
+  "targets": {
+    "v (linear speed)": {
+      "direct_r2": 0.014,
+      "z_t_r2": 0.5891,
+      "e_t_r2": 0.4231
+    },
+    "w (yaw rate)": {
+      "direct_r2": 0.2944,
+      "z_t_r2": 0.4816,
+      "e_t_r2": 0.1412
+    },
+    "nearest_wall": {
+      "direct_r2": -1.5418,
+      "z_t_r2": 0.3724,
+      "e_t_r2": 0.2503
+    },
+    "ray_front (0d)": {
+      "direct_r2": 0.1182,
+      "z_t_r2": 0.4549,
+      "e_t_r2": 0.4941
+    },
+    "ray_right (-60d)": {
+      "direct_r2": -0.0716,
+      "z_t_r2": 0.1481,
+      "e_t_r2": 0.2013
+    },
+    "ray_left (+60d)": {
+      "direct_r2": 0.3854,
+      "z_t_r2": 0.8067,
+      "e_t_r2": 0.6421
+    },
+    "side_right (-90d)": {
+      "direct_r2": 0.4816,
+      "z_t_r2": 0.6601,
+      "e_t_r2": 0.5378
+    },
+    "side_left (+90d)": {
+      "direct_r2": 0.5467,
+      "z_t_r2": 0.7783,
+      "e_t_r2": 0.6679
+    }
+  }
+}
