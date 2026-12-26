@@ -15,8 +15,8 @@ __pycache__/
 ._*
 
 # Periodic training checkpoints (keep best_*_model.pt & training_history.json)
-checkpoints*/iter_*.pt
-checkpoints*/latest*.pt
+**/iter_*.pt
+**/latest*.pt
 
 # Large video recordings (hosted externally via Google Drive)
 *.mp4
