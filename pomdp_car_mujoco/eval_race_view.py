@@ -179,6 +179,7 @@ def run_race_eval(args: argparse.Namespace) -> None:
         blue_reward_scale = 0.05
         obs_mode = "raycast"
         image_size = 64
+        vision_pano = False
         action_repeat = 1
         print("=" * 112)
         print(
@@ -214,6 +215,8 @@ def run_race_eval(args: argparse.Namespace) -> None:
         reward_scale = float(cfg.get("reward_scale", 1.0))
         obs_mode = str(cfg.get("obs_mode", "raycast"))
         image_size = int(cfg.get("image_size", 64))
+        vision_pano = bool(cfg.get("vision_pano", False))
+        vision_side_dim = int(cfg.get("vision_side_dim", 0))
         action_repeat = int(cfg.get("action_repeat", 1))
         laps = args.laps if args.laps_override else int(cfg.get("laps", 1))
         if args.blue_checkpoint:
@@ -222,11 +225,17 @@ def run_race_eval(args: argparse.Namespace) -> None:
         else:
             blue_model = red_model
             blue_reward_scale = reward_scale
+        obs_desc = (
+            f"Obs=VISION {'PANO ' + str(image_size) + 'x' + str(2 * image_size) + ' [L|F|R]' if vision_pano else str(image_size) + 'x' + str(image_size)}"
+            f"{f'+{vision_side_dim}SideRays' if vision_side_dim > 0 else ''}"
+            if obs_mode == "vision"
+            else f"Sensors: front={ray_cutoff:.1f}m, side={side_ray_cutoff:.1f}m"
+        )
         print("=" * 112)
         print(
             f" PHASE 2 {num_cars}-CAR RACE DEMO | Track={track} ({laps} lap) | "
             f"Drive={'TORQUE' if torque_control else 'VELOCITY'} | "
-            f"Sensors: front={ray_cutoff:.1f}m, side={side_ray_cutoff:.1f}m | "
+            f"{obs_desc} | "
             f"Policy={Path(args.checkpoint).name}"
             f"{' vs ' + Path(args.blue_checkpoint).name if args.blue_checkpoint else ' (shared)'}"
         )
@@ -279,6 +288,7 @@ def run_race_eval(args: argparse.Namespace) -> None:
         "continue_on_crash": not args.stop_on_crash,
         "obs_mode": obs_mode,
         "image_size": image_size,
+        "vision_pano": vision_pano,
         "action_repeat": action_repeat,
     }
     if side_angles is not None:
@@ -304,6 +314,7 @@ def run_race_eval(args: argparse.Namespace) -> None:
     print(
         f" Dynamics: {spd_desc} | max_steer={args.max_steer:.2f} rad | "
         f"grip={args.grip:.2f}x | motor={args.motor_power:.2f}x"
+        f"{f' | steer_deadzone={args.steer_deadzone:.3f}' if args.steer_deadzone > 0.0 else ''}"
     )
 
     ctx_obs_dim = red_model.obs_dim if red_model is not None else env.obs_dim
@@ -386,6 +397,8 @@ def run_race_eval(args: argparse.Namespace) -> None:
                             f_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
                             e_t, _ = red_model.encode_vision(f_t, return_attn=False)
                             obs_in = e_t.cpu().numpy().astype(np.float32)
+                        if red_model.vision_side_dim > 0:
+                            obs_in = np.concatenate([obs_in, env.get_side_rays()], axis=-1)
                     else:
                         obs_in = obs
                     ctx_buf.push_token(obs_in, prev_action, prev_reward)
@@ -402,6 +415,10 @@ def run_race_eval(args: argparse.Namespace) -> None:
                             np.vstack([a0.cpu().numpy(), a_rest.cpu().numpy()]).astype(np.float32),
                             -1.0,
                             1.0,
+                        )
+                    if args.steer_deadzone > 0.0:
+                        actions[:, 1] = np.where(
+                            np.abs(actions[:, 1]) < args.steer_deadzone, 0.0, actions[:, 1]
                         )
 
                 with lock_ctx():
@@ -557,6 +574,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steer", type=float, default=0.60, help="Max front steering angle in radians (<= 0.60).")
     parser.add_argument("--grip", type=float, default=1.0, help="Tire friction multiplier (e.g., 0.5 = slippery, 1.3 = slicks).")
     parser.add_argument("--motor-power", type=float, default=1.0, help="Drive motor torque multiplier (default: 1.0).")
+    parser.add_argument(
+        "--steer-deadzone",
+        type=float,
+        default=0.0,
+        help="Optional inference steering deadzone in [0, 1): snaps |steer| < deadzone to 0.0 to prevent tiny jitters (default: 0.0 = off).",
+    )
 
     parser.add_argument("--episodes", type=int, default=5, help="Number of races (0 = endless until viewer closes).")
     parser.add_argument("--stochastic", action="store_true")

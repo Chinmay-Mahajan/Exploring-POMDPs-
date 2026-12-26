@@ -16,7 +16,7 @@ to [0, 1] in (C, H, W) format) in POMDP reinforcement learning:
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -86,7 +86,9 @@ class HybridViTEncoder(nn.Module):
         embed_dim: Spatial ViT embedding & output ``e_t`` dimension (64 or 128).
         num_heads: Attention heads per ViT layer (default 4).
         num_layers: Number of Pre-LN ViT blocks (default 2).
-        grid_size: Compact spatial grid side length (default 8 -> 8x8 = 64 tokens).
+        grid_size: Compact spatial grid side length ``int`` (default 8 -> 8x8 = 64 tokens)
+            or rectangular ``(grid_h, grid_w)`` tuple (e.g. ``(8, 16)`` for panoramic frames).
+        image_width: Optional input frame width (defaults to ``image_size``).
     """
 
     def __init__(
@@ -96,7 +98,8 @@ class HybridViTEncoder(nn.Module):
         embed_dim: int = 64,
         num_heads: int = 4,
         num_layers: int = 2,
-        grid_size: int = 8,
+        grid_size: Union[int, Tuple[int, int]] = 8,
+        image_width: Optional[int] = None,
     ) -> None:
         super().__init__()
         if embed_dim % num_heads != 0:
@@ -106,14 +109,21 @@ class HybridViTEncoder(nn.Module):
 
         self.in_channels = int(in_channels)
         self.image_size = int(image_size)
+        self.image_height = int(image_size)
+        self.image_width = int(image_width) if image_width is not None else int(image_size)
         self.embed_dim = int(embed_dim)
         self.num_heads = int(num_heads)
         self.num_layers = int(num_layers)
-        self.grid_size = int(grid_size)
-        self.num_patches = self.grid_size * self.grid_size
+        if isinstance(grid_size, (tuple, list)):
+            self.grid_h, self.grid_w = int(grid_size[0]), int(grid_size[1])
+        else:
+            self.grid_h = self.grid_w = int(grid_size)
+        self.grid_size = self.grid_h
+        self.grid_shape = (self.grid_h, self.grid_w)
+        self.num_patches = self.grid_h * self.grid_w
 
         stem_mid = max(32, embed_dim // 2)
-        # 2-layer stride-2 Conv2d stem with LayerNorm + GELU, pooled cleanly to grid_size x grid_size
+        # 2-layer stride-2 Conv2d stem with LayerNorm + GELU, pooled cleanly to (grid_h, grid_w)
         self.conv_stem = nn.Sequential(
             nn.Conv2d(in_channels, stem_mid, kernel_size=4, stride=2, padding=1),
             ChannelLayerNorm2d(stem_mid),
@@ -121,7 +131,7 @@ class HybridViTEncoder(nn.Module):
             nn.Conv2d(stem_mid, embed_dim, kernel_size=4, stride=2, padding=1),
             ChannelLayerNorm2d(embed_dim),
             nn.GELU(),
-            nn.AdaptiveAvgPool2d((self.grid_size, self.grid_size)),
+            nn.AdaptiveAvgPool2d((self.grid_h, self.grid_w)),
         )
 
         # Learnable [CLS] token + 2D spatial positional embeddings (1 + grid_size^2)

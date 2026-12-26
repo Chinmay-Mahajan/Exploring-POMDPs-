@@ -328,6 +328,7 @@ class VisionRolloutMiniBatch:
     returns: torch.Tensor                 # [B, K]
     active_masks: torch.Tensor            # [B, K]
     raycast_targets: torch.Tensor | None  # [B, K, ray_dim] or None
+    side_rays: torch.Tensor | None = None # [B, K, side_dim] or None
 
 
 class VisionSequenceRolloutBuffer:
@@ -344,20 +345,30 @@ class VisionSequenceRolloutBuffer:
         image_size: int,
         act_dim: int,
         ray_target_dim: int = 0,
+        image_width: int | None = None,
+        side_ray_dim: int = 0,
     ) -> None:
         self.rollout_steps = int(rollout_steps)
         self.num_envs = int(num_envs)
         self.image_size = int(image_size)
+        self.image_height = int(image_size)
+        self.image_width = int(image_width) if image_width is not None else int(image_size)
         self.act_dim = int(act_dim)
         self.ray_target_dim = int(ray_target_dim)
+        self.side_ray_dim = int(side_ray_dim)
 
         self.frames = np.zeros(
-            (rollout_steps, num_envs, 3, self.image_size, self.image_size), dtype=np.uint8
+            (rollout_steps, num_envs, 3, self.image_height, self.image_width), dtype=np.uint8
         )
         self.prev_ar = np.zeros((rollout_steps, num_envs, act_dim + 1), dtype=np.float32)
         self.raycast_targets = (
             np.zeros((rollout_steps, num_envs, self.ray_target_dim), dtype=np.float32)
             if self.ray_target_dim > 0
+            else None
+        )
+        self.side_rays = (
+            np.zeros((rollout_steps, num_envs, self.side_ray_dim), dtype=np.float32)
+            if self.side_ray_dim > 0
             else None
         )
         self.actions = np.zeros((rollout_steps, num_envs, act_dim), dtype=np.float32)
@@ -392,6 +403,7 @@ class VisionSequenceRolloutBuffer:
         trunc_bootstrap_values: np.ndarray | None = None,
         active_masks: np.ndarray | None = None,
         raycast_targets: np.ndarray | None = None,
+        side_rays: np.ndarray | None = None,
     ) -> None:
         if self.ptr >= self.rollout_steps:
             raise RuntimeError(
@@ -413,6 +425,8 @@ class VisionSequenceRolloutBuffer:
             self.active_masks[t] = active_masks.astype(np.float32)
         if self.raycast_targets is not None and raycast_targets is not None:
             self.raycast_targets[t] = raycast_targets
+        if self.side_rays is not None and side_rays is not None:
+            self.side_rays[t] = side_rays
         self.ptr += 1
 
     def compute_gae(
@@ -470,6 +484,7 @@ class VisionSequenceRolloutBuffer:
         c_returns = _to_chunks(self.returns)
         c_active = _to_chunks(self.active_masks)
         c_rays = _to_chunks(self.raycast_targets) if self.raycast_targets is not None else None
+        c_side = _to_chunks(self.side_rays) if self.side_rays is not None else None
 
         perm = np.random.permutation(total_chunks)
         for start in range(0, total_chunks, minibatch_chunks):
@@ -488,6 +503,11 @@ class VisionSequenceRolloutBuffer:
                 raycast_targets=(
                     torch.as_tensor(c_rays[idx], dtype=torch.float32, device=device)
                     if c_rays is not None
+                    else None
+                ),
+                side_rays=(
+                    torch.as_tensor(c_side[idx], dtype=torch.float32, device=device)
+                    if c_side is not None
                     else None
                 ),
             )

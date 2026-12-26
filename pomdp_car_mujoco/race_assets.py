@@ -577,6 +577,11 @@ def _car_body_xml(
       <!-- Front-facing F1 T-cam egocentric RGB camera (looks along +X, pitched 14 deg down) -->
       <camera name="{prefix}_ego_cam" pos="0.22 0.0 0.52"
               xyaxes="0 -1 0 0.241922 0 0.970296" fovy="75"/>
+      <!-- Left & Right flank cameras (+68 / -68 deg yaw, 14 deg down, fovy=100 for seamless 198 deg pano) -->
+      <camera name="{prefix}_left_cam" pos="0.10 0.22 0.46"
+              xyaxes="0.927184 -0.374607 0 0.090626 0.224306 0.970296" fovy="100"/>
+      <camera name="{prefix}_right_cam" pos="0.10 -0.22 0.46"
+              xyaxes="-0.927184 -0.374607 0 0.090626 -0.224306 0.970296" fovy="100"/>
 
       <!-- Front-facing +/-60 deg rangefinder sites -->
 {ray_sites_xml}

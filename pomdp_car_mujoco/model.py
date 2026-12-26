@@ -31,7 +31,7 @@ would leak velocity/position cues from a previous episode!
 from __future__ import annotations
 
 import copy
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -230,10 +230,13 @@ class TransformerActorCritic(nn.Module):
         log_std_max: float = LOG_STD_MAX,
         obs_mode: str = "raycast",
         image_size: int = 64,
+        image_width: Optional[int] = None,
         vision_embed_dim: int = 64,
+        vision_side_dim: int = 0,
+        vision_side_embed_dim: int = 16,
         vision_num_heads: int = 4,
         vision_num_layers: int = 2,
-        vision_grid_size: int = 8,
+        vision_grid_size: Union[int, Tuple[int, int]] = 8,
         detach_critic: bool = False,
         aux_raycast_dim: int = 0,
         aux_next_latent: bool = False,
@@ -249,8 +252,15 @@ class TransformerActorCritic(nn.Module):
 
         self.obs_mode = str(obs_mode)
         self.image_size = int(image_size)
+        self.image_width = int(image_width) if image_width is not None else int(image_size)
         self.vision_embed_dim = int(vision_embed_dim)
-        self.obs_dim = int(vision_embed_dim if self.obs_mode == "vision" else obs_dim)
+        self.vision_side_dim = int(vision_side_dim) if self.obs_mode == "vision" else 0
+        self.vision_side_embed_dim = int(vision_side_embed_dim) if self.vision_side_dim > 0 else 0
+        self.obs_dim = int(
+            (self.vision_embed_dim + self.vision_side_dim)
+            if self.obs_mode == "vision"
+            else obs_dim
+        )
         self.act_dim = int(act_dim)
         self.token_dim = self.obs_dim + self.act_dim + 1  # [o_t or e_t, a_{t-1}, r_{t-1}]
         self.ctx_len = int(ctx_len)
@@ -271,6 +281,7 @@ class TransformerActorCritic(nn.Module):
             self.vision_encoder = HybridViTEncoder(
                 in_channels=3,
                 image_size=self.image_size,
+                image_width=self.image_width,
                 embed_dim=self.vision_embed_dim,
                 num_heads=vision_num_heads,
                 num_layers=vision_num_layers,
@@ -283,8 +294,26 @@ class TransformerActorCritic(nn.Module):
                     p.requires_grad_(False)
                 self.target_vit.eval()
 
+        # Optional modality-aligned side-ray encoder (centers [0,1]->[-1,1] and
+        # ends in LayerNorm(16) to match HybridViTEncoder's LayerNorm(64) scale!)
+        self.side_encoder: Optional[nn.Module] = None
+        if self.vision_side_dim > 0:
+            self.side_encoder = nn.Sequential(
+                nn.Linear(self.vision_side_dim, self.vision_side_embed_dim),
+                nn.GELU(),
+                nn.Linear(self.vision_side_embed_dim, self.vision_side_embed_dim),
+                nn.LayerNorm(self.vision_side_embed_dim),
+            )
+            _ortho_init(self.side_encoder[0], gain=2.0 ** 0.5)
+            _ortho_init(self.side_encoder[2], gain=1.0)
+
         # Input projection + learned positional embeddings
-        self.token_embed = nn.Linear(self.token_dim, d_model)
+        embed_in_dim = (
+            self.vision_embed_dim + self.vision_side_embed_dim + self.act_dim + 1
+            if self.side_encoder is not None
+            else self.token_dim
+        )
+        self.token_embed = nn.Linear(embed_in_dim, d_model)
         self.pos_embed = nn.Parameter(torch.randn(1, ctx_len, d_model) * 0.02)
 
         # Stack of Pre-LN Causal Transformer blocks (GTrXL GRU-gated by default)
@@ -306,11 +335,12 @@ class TransformerActorCritic(nn.Module):
         self.actor_log_std = nn.Parameter(torch.full((act_dim,), float(init_log_std)))
         self.critic = nn.Linear(d_model, 1)
 
-        # Optional Task 4 auxiliary supervision heads
+        # Optional Task 4 auxiliary supervision heads (operate on visual embedding e_t)
+        aux_e_dim = self.vision_embed_dim if self.obs_mode == "vision" else self.obs_dim
         self.aux_raycast_head: Optional[nn.Module] = None
         if self.aux_raycast_dim > 0:
             self.aux_raycast_head = nn.Sequential(
-                nn.Linear(self.obs_dim, 64),
+                nn.Linear(aux_e_dim, 64),
                 nn.GELU(),
                 nn.Linear(64, self.aux_raycast_dim),
                 nn.Sigmoid(),
@@ -323,7 +353,7 @@ class TransformerActorCritic(nn.Module):
                 nn.Linear(d_model + act_dim, 128),
                 nn.LayerNorm(128),
                 nn.GELU(),
-                nn.Linear(128, self.obs_dim),
+                nn.Linear(128, aux_e_dim),
             )
 
         # Clean PPO-friendly initialization for heads
@@ -373,7 +403,15 @@ class TransformerActorCritic(nn.Module):
         attn_mask = build_causal_episode_mask(dones=dones, n_heads=self.n_heads)
 
         # Align positional embeddings cleanly (supports K == ctx_len and shorter K)
-        x = self.token_embed(tokens) + self.pos_embed[:, :seq_len, :]
+        if self.side_encoder is not None:
+            e_part = tokens[..., : self.vision_embed_dim]
+            s_part = tokens[..., self.vision_embed_dim : self.vision_embed_dim + self.vision_side_dim]
+            ar_part = tokens[..., self.vision_embed_dim + self.vision_side_dim :]
+            side_emb = self.side_encoder(2.0 * s_part - 1.0)
+            tok_in = torch.cat([e_part, side_emb, ar_part], dim=-1)
+        else:
+            tok_in = tokens
+        x = self.token_embed(tok_in) + self.pos_embed[:, :seq_len, :]
 
         attn_list: Optional[List[torch.Tensor]] = [] if return_attn else None
         for block in self.blocks:
@@ -485,6 +523,7 @@ class TransformerActorCritic(nn.Module):
         dones: torch.Tensor,
         actions: torch.Tensor,
         return_latents: bool = False,
+        side_rays: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """End-to-end ViT + GTrXL PPO evaluation on length-K frame chunks.
 
@@ -494,6 +533,7 @@ class TransformerActorCritic(nn.Module):
             dones:   ``[B, K]`` episode-boundary flags
             actions: ``[B, K, act_dim]`` sampled actions
             return_latents: If True, also return ``(e_seq, z_seq)`` for aux losses.
+            side_rays: Optional ``[B, K, vision_side_dim]`` side flank distances.
 
         Returns:
             ``(log_probs, entropy, values)`` or ``(log_probs, entropy, values, e_seq, z_seq)``.
@@ -505,7 +545,10 @@ class TransformerActorCritic(nn.Module):
         e_flat, _ = self.vision_encoder(flat_frames, return_attn=False)
         e_seq = e_flat.reshape(batch_size, seq_len, self.vision_embed_dim)
 
-        tokens = torch.cat([e_seq, prev_ar], dim=-1)  # [B, K, vision_embed_dim + act_dim + 1]
+        if side_rays is not None:
+            tokens = torch.cat([e_seq, side_rays, prev_ar], dim=-1)
+        else:
+            tokens = torch.cat([e_seq, prev_ar], dim=-1)  # [B, K, vision_embed_dim + act_dim + 1]
         z_seq, _ = self.encode(tokens, dones=dones, return_attn=False)
         dist, values = self._dist_and_value_from_latent(z_seq)
         log_probs = dist.log_prob(actions)

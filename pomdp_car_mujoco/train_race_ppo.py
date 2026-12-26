@@ -65,8 +65,12 @@ class VectorRaceEnv:
         self.num_agents = self.num_cars * self.num_races
         self.obs_mode = self.envs[0].obs_mode
         self.image_size = self.envs[0].image_size
+        self.image_height = self.envs[0].image_height
+        self.image_width = self.envs[0].image_width
         self.obs_dim = self.envs[0].obs_dim
         self.raycast_obs_dim = self.envs[0].raycast_obs_dim
+        self.n_front_rays = self.envs[0].n_front_rays
+        self.n_side_rays = self.envs[0].n_side_rays
         self.n_rays = self.envs[0].n_rays
         self.act_dim = self.envs[0].act_dim
         self.dt = self.envs[0].dt
@@ -74,11 +78,18 @@ class VectorRaceEnv:
         self.target_race_dist = self.envs[0].target_race_dist
         self._base_seed = int(seed)
         self.last_frames_u8 = np.zeros(
-            (self.num_agents, 3, self.image_size, self.image_size), dtype=np.uint8
+            (self.num_agents, 3, self.image_height, self.image_width), dtype=np.uint8
         )
         self.last_raycast_obs = np.zeros(
             (self.num_agents, self.raycast_obs_dim), dtype=np.float32
         )
+        self.last_final_side_rays = np.zeros(
+            (self.num_agents, self.n_side_rays), dtype=np.float32
+        )
+
+    def get_side_rays(self) -> np.ndarray:
+        """Return normalized noisy side flank ray distances ``[num_agents, n_side_rays]``."""
+        return self.last_raycast_obs[:, self.n_front_rays : self.n_rays].copy()
 
     def close(self) -> None:
         for env in self.envs:
@@ -87,7 +98,7 @@ class VectorRaceEnv:
     def _alloc_obs(self) -> np.ndarray:
         if self.obs_mode == "vision":
             return np.empty(
-                (self.num_agents, 3, self.image_size, self.image_size), dtype=np.float32
+                (self.num_agents, 3, self.image_height, self.image_width), dtype=np.float32
             )
         return np.empty((self.num_agents, self.obs_dim), dtype=np.float32)
 
@@ -141,6 +152,9 @@ class VectorRaceEnv:
             if race_over:
                 for k in range(n):
                     final_obs[lo + k] = obs_r[k].copy()
+                    self.last_final_side_rays[lo + k] = info_r["raycast_obs"][
+                        k, env.n_front_rays : env.n_rays
+                    ].copy()
 
                 completed_races.append(
                     {
@@ -487,9 +501,15 @@ def train(args: argparse.Namespace) -> None:
 
     # Auto-assign separate checkpoint & plot folders per (track, num_cars, obs_mode, aux)
     is_vision = args.obs_mode == "vision"
+    vision_pano = bool(is_vision and args.vision_pano)
+    vision_side_rays = bool(is_vision and args.vision_side_rays)
+    image_width = (2 * args.image_size) if vision_pano else args.image_size
+    vision_grid_size = (8, 16) if vision_pano else 8
     aux_suffix = ""
     if is_vision:
-        aux_suffix = "_vision"
+        aux_suffix = "_vision_pano" if vision_pano else "_vision"
+        if vision_side_rays:
+            aux_suffix += "_sideray"
         if args.aux_raycast:
             aux_suffix += "_auxray"
         if args.aux_next_latent:
@@ -541,11 +561,13 @@ def train(args: argparse.Namespace) -> None:
         "continue_on_crash": not args.stop_on_crash,
         "obs_mode": args.obs_mode,
         "image_size": args.image_size,
+        "vision_pano": vision_pano,
         "action_repeat": action_repeat,
     }
     vec_env = VectorRaceEnv(num_races=args.num_races, env_kwargs=env_kwargs, seed=args.seed)
     num_agents = vec_env.num_agents
-    obs_dim = args.vision_embed_dim if is_vision else vec_env.obs_dim
+    vision_side_dim = vec_env.n_side_rays if vision_side_rays else 0
+    obs_dim = (args.vision_embed_dim + vision_side_dim) if is_vision else vec_env.obs_dim
     act_dim = vec_env.act_dim
     gated = not args.no_gated
     aux_raycast_dim = vec_env.n_rays if (is_vision and args.aux_raycast) else 0
@@ -557,6 +579,11 @@ def train(args: argparse.Namespace) -> None:
         "num_cars": args.num_cars,
         "obs_mode": args.obs_mode,
         "image_size": args.image_size,
+        "image_width": image_width,
+        "vision_pano": vision_pano,
+        "vision_side_rays": vision_side_rays,
+        "vision_side_dim": vision_side_dim,
+        "vision_grid_size": list(vision_grid_size) if isinstance(vision_grid_size, tuple) else vision_grid_size,
         "action_repeat": action_repeat,
         "vision_embed_dim": args.vision_embed_dim,
         "detach_critic": bool(args.detach_critic),
@@ -605,7 +632,10 @@ def train(args: argparse.Namespace) -> None:
         log_std_min=args.log_std_min,
         obs_mode=args.obs_mode,
         image_size=args.image_size,
+        image_width=image_width,
         vision_embed_dim=args.vision_embed_dim,
+        vision_side_dim=vision_side_dim,
+        vision_grid_size=vision_grid_size,
         detach_critic=args.detach_critic,
         aux_raycast_dim=aux_raycast_dim,
         aux_next_latent=use_aux_next_latent,
@@ -717,9 +747,12 @@ def train(args: argparse.Namespace) -> None:
             aux_desc.append(f"aux_raycast({aux_raycast_dim}d, w={args.aux_raycast_coef})")
         if use_aux_next_latent:
             aux_desc.append(f"JEPA aux_next_latent(cosine, w={args.aux_coef}, ema_tau={args.ema_tau})")
+        grid_desc = f"{vision_grid_size[0]}x{vision_grid_size[1]}" if isinstance(vision_grid_size, tuple) else f"{vision_grid_size}x{vision_grid_size}"
+        pano_desc = " [Left|Front|Right 198deg pano]" if vision_pano else ""
+        side_desc = f" + {vision_side_dim} side flank rays (±75/90/105°, {args.side_ray_cutoff:.1f}m)" if vision_side_dim > 0 else ""
         print(
-            f" Vision POMDP: RGB {args.image_size}x{args.image_size}x3 (action_repeat={action_repeat}, dt={vec_env.dt:.2f}s) -> "
-            f"HybridViT(embed={args.vision_embed_dim}, 8x8 tokens) -> GTrXL | Aux: {', '.join(aux_desc) if aux_desc else 'OFF (pure RL)'}"
+            f" Vision POMDP: RGB {args.image_size}x{image_width}x3{pano_desc} (action_repeat={action_repeat}, dt={vec_env.dt:.2f}s) -> "
+            f"HybridViT(embed={args.vision_embed_dim}, {grid_desc} tokens){side_desc} -> GTrXL | Aux: {', '.join(aux_desc) if aux_desc else 'OFF (pure RL)'}"
         )
     else:
         print(
@@ -744,8 +777,10 @@ def train(args: argparse.Namespace) -> None:
             args.rollout_steps,
             num_agents,
             image_size=args.image_size,
+            image_width=image_width,
             act_dim=act_dim,
             ray_target_dim=aux_raycast_dim,
+            side_ray_dim=vision_side_dim,
         )
     else:
         rollout_buf = SequenceRolloutBuffer(args.rollout_steps, num_agents, model.token_dim, act_dim)
@@ -776,6 +811,7 @@ def train(args: argparse.Namespace) -> None:
             for _step in range(args.rollout_steps):
                 if is_vision:
                     curr_frames_u8 = vec_env.last_frames_u8.copy()
+                    curr_side_rays = vec_env.get_side_rays() if vision_side_dim > 0 else None
                     curr_rays_gt = (
                         vec_env.last_raycast_obs[:, :aux_raycast_dim].copy()
                         if aux_raycast_dim > 0
@@ -785,6 +821,8 @@ def train(args: argparse.Namespace) -> None:
                         frames_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
                         e_t, _ = model.encode_vision(frames_t, return_attn=False)
                         obs_feat = e_t.cpu().numpy().astype(np.float32)
+                    if curr_side_rays is not None:
+                        obs_feat = np.concatenate([obs_feat, curr_side_rays], axis=-1)
                     step_tokens = ctx_buf.push_token(obs_feat, prev_action, prev_reward)
                 else:
                     step_tokens = ctx_buf.push_token(obs, prev_action, prev_reward)
@@ -814,6 +852,8 @@ def train(args: argparse.Namespace) -> None:
                                 f_t = torch.as_tensor(final_obs[a][None, ...], dtype=torch.float32, device=device)
                                 fe_t, _ = model.encode_vision(f_t, return_attn=False)
                                 final_feat = fe_t[0].cpu().numpy().astype(np.float32)
+                            if vision_side_dim > 0:
+                                final_feat = np.concatenate([final_feat, vec_env.last_final_side_rays[a]], axis=-1)
                         else:
                             final_feat = final_obs[a]
                         trunc_bootstrap[a] = _compute_truncated_final_value(
@@ -842,6 +882,7 @@ def train(args: argparse.Namespace) -> None:
                         trunc_bootstrap_values=trunc_bootstrap,
                         active_masks=active_np,
                         raycast_targets=curr_rays_gt,
+                        side_rays=curr_side_rays,
                     )
                 else:
                     rollout_buf.add(
@@ -887,6 +928,8 @@ def train(args: argparse.Namespace) -> None:
                         torch.as_tensor(obs, dtype=torch.float32, device=device), return_attn=False
                     )
                     last_feat = e_last.cpu().numpy().astype(np.float32)
+                if vision_side_dim > 0:
+                    last_feat = np.concatenate([last_feat, vec_env.get_side_rays()], axis=-1)
             else:
                 last_feat = obs
             last_values = _compute_bootstrap_values(
@@ -910,7 +953,7 @@ def train(args: argparse.Namespace) -> None:
                 if is_vision:
                     frame_chunks = np.ascontiguousarray(
                         np.swapaxes(rollout_buf.frames, 0, 1).reshape(
-                            total_chunks, args.ctx_len, 3, args.image_size, args.image_size
+                            total_chunks, args.ctx_len, 3, rollout_buf.image_height, rollout_buf.image_width
                         )
                     )
                     ar_chunks = np.ascontiguousarray(
@@ -918,15 +961,30 @@ def train(args: argparse.Namespace) -> None:
                             total_chunks, args.ctx_len, act_dim + 1
                         )
                     )
+                    side_chunks = (
+                        np.ascontiguousarray(
+                            np.swapaxes(rollout_buf.side_rays, 0, 1).reshape(
+                                total_chunks, args.ctx_len, vision_side_dim
+                            )
+                        )
+                        if rollout_buf.side_rays is not None
+                        else None
+                    )
                     ref_parts: List[np.ndarray] = []
                     for c0 in range(0, total_chunks, args.minibatch_chunks):
                         c1 = min(c0 + args.minibatch_chunks, total_chunks)
                         f_mb = torch.as_tensor(frame_chunks[c0:c1], dtype=torch.float32, device=device) * (1.0 / 255.0)
+                        s_mb = (
+                            torch.as_tensor(side_chunks[c0:c1], dtype=torch.float32, device=device)
+                            if side_chunks is not None
+                            else None
+                        )
                         lp_c, _, _ = model.evaluate_vision_sequences(
                             f_mb,
                             torch.as_tensor(ar_chunks[c0:c1], dtype=torch.float32, device=device),
                             torch.as_tensor(done_chunks[c0:c1], dtype=torch.float32, device=device),
                             torch.as_tensor(act_chunks[c0:c1], dtype=torch.float32, device=device),
+                            side_rays=s_mb,
                         )
                         ref_parts.append(lp_c.cpu().numpy())
                     ref_logp_np = np.concatenate(ref_parts, axis=0).reshape(num_agents, args.rollout_steps)
@@ -980,7 +1038,7 @@ def train(args: argparse.Namespace) -> None:
                     if is_vision:
                         # Always return (e_seq, z_seq) in vision mode for e_t_std collapse logging & aux heads
                         new_logp, entropy, new_values, e_seq, z_seq = model.evaluate_vision_sequences(
-                            mb.frames, mb.prev_ar, mb.dones, mb.actions, return_latents=True
+                            mb.frames, mb.prev_ar, mb.dones, mb.actions, return_latents=True, side_rays=mb.side_rays
                         )
                     else:
                         new_logp, entropy, new_values = model.evaluate_sequences(
@@ -1269,7 +1327,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--laps", type=int, default=1, help="Laps required to win 1st place.")
     # Vision observation mode & auxiliary CV experiments
     parser.add_argument("--obs-mode", type=str, default="raycast", choices=["raycast", "vision"], help="Observation mode: raycast (default baseline) or egocentric RGB vision.")
-    parser.add_argument("--image-size", type=int, default=64, choices=[64, 84], help="Square RGB camera resolution in vision mode (64 or 84).")
+    parser.add_argument("--image-size", type=int, default=64, choices=[64, 84], help="Camera frame height in vision mode (64 or 84; width is 2x when --vision-pano is enabled).")
+    parser.add_argument("--vision-pano", action="store_true", help="3-camera horizontal panorama [Left|Front|Right] (~198 deg FOV, H x 2H stitched RGB, 8x16 ViT grid).")
+    parser.add_argument("--vision-side-rays", action="store_true", help="Fast hybrid blind-spot radar: append 6 noisy side flank distances (±75°, ±90°, ±105°, 4m) to GTrXL token alongside front RGB ViT e_t (zero extra renders).")
     parser.add_argument("--action-repeat", type=int, default=None, help="Control repeats per rendered frame (default: 2 in vision mode, 1 in raycast mode).")
     parser.add_argument("--vision-embed-dim", type=int, default=64, choices=[64, 128], help="HybridViTEncoder output embedding size e_t (64 or 128).")
     parser.add_argument("--detach-critic", action="store_true", help="Detach temporal latent z_t into critic head so value spikes cannot scramble ViT/GTrXL.")

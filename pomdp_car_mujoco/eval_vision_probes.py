@@ -92,17 +92,25 @@ def _blend_attention_overlay(
     out_size: int = 224,
     alpha: float = 0.48,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Upsample [CLS]-to-patch attention map and overlay an inferno heatmap on the RGB frame."""
+    """Upsample [CLS]-to-patch attention map and overlay an inferno heatmap on the RGB frame.
+
+    Supports both square ``(H, H)`` and rectangular panoramic ``(H, 2*H)`` frames,
+    scaling width proportionally to preserve the exact aspect ratio.
+    """
+    _, in_h, in_w = frame_chw.shape
+    out_h = int(out_size)
+    out_w = max(1, int(round(out_h * (in_w / max(in_h, 1)))))
+
     rgb_hwc = np.clip(np.transpose(frame_chw, (1, 2, 0)), 0.0, 1.0)
     raw_u8 = (rgb_hwc * 255.0).astype(np.uint8)
     raw_up = np.asarray(
-        Image.fromarray(raw_u8).resize((out_size, out_size), Image.Resampling.BILINEAR),
+        Image.fromarray(raw_u8).resize((out_w, out_h), Image.Resampling.BILINEAR),
         dtype=np.float32,
     ) / 255.0
 
-    # Upsample 8x8 attention smoothly via PyTorch bilinear interpolation
+    # Upsample (grid_h, grid_w) attention smoothly via PyTorch bilinear interpolation
     a_t = torch.from_numpy(attn_hw).float().unsqueeze(0).unsqueeze(0)
-    a_up = F.interpolate(a_t, size=(out_size, out_size), mode="bilinear", align_corners=False)[0, 0].numpy()
+    a_up = F.interpolate(a_t, size=(out_h, out_w), mode="bilinear", align_corners=False)[0, 0].numpy()
     a_min, a_max = float(a_up.min()), float(a_up.max())
     a_norm = (a_up - a_min) / max(a_max - a_min, 1e-8)
 
@@ -127,6 +135,7 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
     track = args.track if args.track else str(cfg.get("track", "grand_prix"))
     num_cars = int(cfg.get("num_cars", 2))
     image_size = int(cfg.get("image_size", 64))
+    vision_pano = bool(cfg.get("vision_pano", False))
     action_repeat = int(cfg.get("action_repeat", 2))
     ctx_len = int(cfg["ctx_len"])
     reward_scale = float(cfg.get("reward_scale", 1.0))
@@ -142,6 +151,7 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
         speed_std=float(cfg.get("speed_std", 0.75)),
         obs_mode="vision",
         image_size=image_size,
+        vision_pano=vision_pano,
         action_repeat=action_repeat,
         start_mode="rolling",
         sensor_noise=True,
@@ -163,7 +173,7 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
     clip_attn: List[np.ndarray] = []
     clip_meta: List[Tuple[int, float, float]] = []
 
-    grid_g = model.vision_encoder.grid_size  # 8
+    grid_h, grid_w = model.vision_encoder.grid_h, model.vision_encoder.grid_w
     total_collected = 0
     step_idx = 0
 
@@ -175,7 +185,12 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
                 want_clip = len(clip_raw) < args.clip_steps
                 e_t, vit_attn = model.encode_vision(frames_t, return_attn=want_clip)
                 e_np = e_t.cpu().numpy().astype(np.float32)
-                ctx_buf.push_token(e_np, prev_act, prev_rew)
+                obs_feat = (
+                    np.concatenate([e_np, env.get_side_rays()], axis=-1)
+                    if model.vision_side_dim > 0
+                    else e_np
+                )
+                ctx_buf.push_token(obs_feat, prev_act, prev_rew)
                 toks_t, dones_t = ctx_buf.get_tensors(device)
                 z_seq, _ = model.encode(toks_t, dones=dones_t, return_attn=False)
                 z_last = z_seq[:, -1, :]  # [N, d_model]
@@ -187,7 +202,7 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
             if want_clip and env.alive[0] and vit_attn is not None:
                 # vit_attn: [N, heads, 1+G*G, 1+G*G] -> car 0, mean across heads, CLS -> patches
                 cls_to_patches = vit_attn[0, :, 0, 1:].mean(dim=0).cpu().numpy()
-                attn_map = cls_to_patches.reshape(grid_g, grid_g)
+                attn_map = cls_to_patches.reshape(grid_h, grid_w)
                 clip_raw.append(obs[0].copy())
                 clip_attn.append(attn_map)
                 c0_spd = float(info["true_state"]["cars"][0]["forward_speed"])
@@ -204,6 +219,8 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
                     total_collected += 1
 
             acts = np.clip(act_t.cpu().numpy().astype(np.float32), -1.0, 1.0)
+            if args.steer_deadzone > 0.0:
+                acts[:, 1] = np.where(np.abs(acts[:, 1]) < args.steer_deadzone, 0.0, acts[:, 1])
             obs, rews, term, trunc, info = env.step(acts)
             done = term | trunc
             ctx_buf.mark_step_done((done | (~env.alive)).astype(np.float32))
@@ -244,17 +261,26 @@ def run_probes(args: argparse.Namespace) -> Dict[str, float]:
         fig.savefig(out_dir / "vit_attention_grid.png")
         plt.close(fig)
 
-        # Animated side-by-side GIF (Raw RGB | ViT Attention Overlay)
+        # Animated GIF (side-by-side for square; stacked Top/Bottom for wide pano)
         gif_imgs: List[Image.Image] = []
         for ci in range(len(clip_raw)):
             raw_u8, ov_u8 = _blend_attention_overlay(clip_raw[ci], clip_attn[ci], out_size=192)
+            ph, pw = raw_u8.shape[:2]
             st_i, spd_i, w_i = clip_meta[ci]
-            canvas = Image.new("RGB", (396, 224), (15, 23, 42))
-            canvas.paste(Image.fromarray(raw_u8), (4, 28))
-            canvas.paste(Image.fromarray(ov_u8), (200, 28))
-            draw = ImageDraw.Draw(canvas)
-            draw.text((8, 6), f"Raw Ego ({image_size}x{image_size})  t={st_i}", fill=(240, 244, 248))
-            draw.text((202, 6), f"ViT Attn | v={spd_i:.1f}m/s w={w_i:.1f}m", fill=(253, 186, 116))
+            if pw > ph:
+                canvas = Image.new("RGB", (pw + 8, 2 * ph + 52), (15, 23, 42))
+                canvas.paste(Image.fromarray(raw_u8), (4, 24))
+                canvas.paste(Image.fromarray(ov_u8), (4, 24 + ph + 24))
+                draw = ImageDraw.Draw(canvas)
+                draw.text((8, 6), f"Raw Pano [L|F|R] ({env.image_height}x{env.image_width})  t={st_i}", fill=(240, 244, 248))
+                draw.text((8, 24 + ph + 6), f"ViT Attn | v={spd_i:.1f}m/s w={w_i:.1f}m", fill=(253, 186, 116))
+            else:
+                canvas = Image.new("RGB", (2 * pw + 12, ph + 32), (15, 23, 42))
+                canvas.paste(Image.fromarray(raw_u8), (4, 28))
+                canvas.paste(Image.fromarray(ov_u8), (pw + 8, 28))
+                draw = ImageDraw.Draw(canvas)
+                draw.text((8, 6), f"Raw Ego ({image_size}x{image_size})  t={st_i}", fill=(240, 244, 248))
+                draw.text((pw + 10, 6), f"ViT Attn | v={spd_i:.1f}m/s w={w_i:.1f}m", fill=(253, 186, 116))
             gif_imgs.append(canvas.quantize(colors=128))
         gif_imgs[0].save(
             str(out_dir / "vit_attention_rollout.gif"),
@@ -340,6 +366,7 @@ def record_full_race_attention_gif(
     device_str: str = "auto",
     panel_size: int = 256,
     deterministic: bool = True,
+    steer_deadzone: float = 0.0,
 ) -> Dict[str, object]:
     """Record an ENTIRE race from a single car's egocentric camera as a split GIF.
 
@@ -355,6 +382,7 @@ def record_full_race_attention_gif(
     use_track = track if track else str(cfg.get("track", "grand_prix"))
     num_cars = int(cfg.get("num_cars", 2))
     image_size = int(cfg.get("image_size", 64))
+    vision_pano = bool(cfg.get("vision_pano", False))
     action_repeat = int(cfg.get("action_repeat", 2))
     ctx_len = int(cfg["ctx_len"])
     reward_scale = float(cfg.get("reward_scale", 1.0))
@@ -370,6 +398,7 @@ def record_full_race_attention_gif(
         speed_std=float(cfg.get("speed_std", 0.75)),
         obs_mode="vision",
         image_size=image_size,
+        vision_pano=vision_pano,
         action_repeat=action_repeat,
         start_mode="demo",
         sensor_noise=True,
@@ -381,15 +410,21 @@ def record_full_race_attention_gif(
     obs, info = env.reset(seed=seed)
     prev_act = np.zeros((num_cars, 2), dtype=np.float32)
     prev_rew = np.zeros((num_cars,), dtype=np.float32)
-    grid_g = model.vision_encoder.grid_size
+    grid_h, grid_w = model.vision_encoder.grid_h, model.vision_encoder.grid_w
 
     pil_frames: List[Image.Image] = []
     car_name = env.car_names[car_idx]
     pad = 8
     header_h = 34
     footer_h = 30
-    total_w = 2 * panel_size + 3 * pad
-    total_h = header_h + panel_size + footer_h
+    panel_h = 200 if vision_pano else panel_size
+    panel_w = (2 * panel_h) if vision_pano else panel_size
+    if vision_pano:
+        total_w = panel_w + 2 * pad
+        total_h = header_h + panel_h + header_h + panel_h + footer_h
+    else:
+        total_w = 2 * panel_w + 3 * pad
+        total_h = header_h + panel_h + footer_h
 
     try:
         for step in range(1, env.max_steps + 1):
@@ -397,16 +432,23 @@ def record_full_race_attention_gif(
             with torch.no_grad():
                 e_t, vit_attn = model.encode_vision(frames_t, return_attn=True)
                 e_np = e_t.cpu().numpy().astype(np.float32)
-                ctx_buf.push_token(e_np, prev_act, prev_rew)
+                obs_feat = (
+                    np.concatenate([e_np, env.get_side_rays()], axis=-1)
+                    if model.vision_side_dim > 0
+                    else e_np
+                )
+                ctx_buf.push_token(obs_feat, prev_act, prev_rew)
                 toks_t, dones_t = ctx_buf.get_tensors(device)
                 act_t, _, _, _ = model.act(toks_t, dones_t, deterministic=deterministic)
 
             acts = np.clip(act_t.cpu().numpy().astype(np.float32), -1.0, 1.0)
+            if steer_deadzone > 0.0:
+                acts[:, 1] = np.where(np.abs(acts[:, 1]) < steer_deadzone, 0.0, acts[:, 1])
             cls_to_patches = vit_attn[car_idx, :, 0, 1:].mean(dim=0).cpu().numpy()
-            attn_map = cls_to_patches.reshape(grid_g, grid_g)
+            attn_map = cls_to_patches.reshape(grid_h, grid_w)
 
-            # Render crisp side-by-side frame (Left: Raw Ego RGB | Right: ViT Attention Overlay)
-            raw_u8, ov_u8 = _blend_attention_overlay(obs[car_idx], attn_map, out_size=panel_size, alpha=0.48)
+            # Render crisp frame (Side-by-side for square; Top Raw / Bottom Attn for wide pano)
+            raw_u8, ov_u8 = _blend_attention_overlay(obs[car_idx], attn_map, out_size=panel_h, alpha=0.48)
             c_state = info["true_state"]["cars"][car_idx]
             spd = float(c_state["forward_speed"])
             w_dist = float(info["min_wall_dist"][car_idx])
@@ -425,28 +467,50 @@ def record_full_race_attention_gif(
                 pct = min(100.0, 100.0 * float(info["progress_m"][car_idx]) / env.target_race_dist)
 
             canvas = Image.new("RGB", (total_w, total_h), (15, 23, 42))
-            canvas.paste(Image.fromarray(raw_u8), (pad, header_h))
-            canvas.paste(Image.fromarray(ov_u8), (2 * pad + panel_size, header_h))
             draw = ImageDraw.Draw(canvas)
+            if vision_pano:
+                canvas.paste(Image.fromarray(raw_u8), (pad, header_h))
+                canvas.paste(Image.fromarray(ov_u8), (pad, header_h + panel_h + header_h))
+                # Draw subtle seam dividers at Left|Front (1/4) and Front|Right (3/4)
+                for y0 in (header_h, header_h + panel_h + header_h):
+                    for x_div in (pad + panel_w // 4, pad + 3 * panel_w // 4):
+                        draw.line([(x_div, y0), (x_div, y0 + panel_h)], fill=(203, 213, 225), width=1)
+                draw.text(
+                    (pad + 4, 10),
+                    f"{car_name} (P{rank}) Raw Pano [LEFT | FRONT | RIGHT] ({env.image_height}x{env.image_width})  t={step * env.dt:4.1f}s",
+                    fill=(241, 245, 249),
+                )
+                draw.text(
+                    (pad + 4, header_h + panel_h + 10),
+                    f"ViT [CLS] Attention Overlay ({grid_h}x{grid_w})   Lap: {pct:5.1f}%",
+                    fill=(253, 186, 116),
+                )
+                footer_y = header_h + panel_h + header_h + panel_h + 8
+                banner_cy = header_h + panel_h + header_h // 2
+            else:
+                canvas.paste(Image.fromarray(raw_u8), (pad, header_h))
+                canvas.paste(Image.fromarray(ov_u8), (2 * pad + panel_w, header_h))
+                draw.text(
+                    (pad + 4, 10),
+                    f"{car_name} (P{rank}) Raw Ego Cam ({image_size}x{image_size})  t={step * env.dt:4.1f}s",
+                    fill=(241, 245, 249),
+                )
+                draw.text(
+                    (2 * pad + panel_w + 4, 10),
+                    f"ViT [CLS] Attention Overlay   Lap: {pct:5.1f}%",
+                    fill=(253, 186, 116),
+                )
+                footer_y = header_h + panel_h + 8
+                banner_cy = header_h + panel_h // 2
             draw.text(
-                (pad + 4, 10),
-                f"{car_name} (P{rank}) Raw Ego Cam ({image_size}x{image_size})  t={step * env.dt:4.1f}s",
-                fill=(241, 245, 249),
-            )
-            draw.text(
-                (2 * pad + panel_size + 4, 10),
-                f"ViT [CLS] Attention Overlay   Lap: {pct:5.1f}%",
-                fill=(253, 186, 116),
-            )
-            draw.text(
-                (pad + 4, header_h + panel_size + 8),
+                (pad + 4, footer_y),
                 f"Speed: {spd:+4.1f} m/s  |  Wall: {w_dist:3.1f} m  |  Throttle: {acts[car_idx,0]:+.2f}  Steer: {acts[car_idx,1]:+.2f}",
                 fill=(186, 230, 253),
             )
             if race_over and info.get("winner") is not None:
-                draw.rectangle([(total_w // 2 - 145, header_h + panel_size // 2 - 20), (total_w // 2 + 145, header_h + panel_size // 2 + 20)], fill=(16, 185, 129))
+                draw.rectangle([(total_w // 2 - 145, banner_cy - 20), (total_w // 2 + 145, banner_cy + 20)], fill=(16, 185, 129))
                 draw.text(
-                    (total_w // 2 - 120, header_h + panel_size // 2 - 6),
+                    (total_w // 2 - 120, banner_cy - 6),
                     f"FINISH! 1ST PLACE: {info['winner']} ({step * env.dt:.1f}s)",
                     fill=(255, 255, 255),
                 )
@@ -497,6 +561,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=str, default=None)
     parser.add_argument("--full-race-gif", type=str, default=None, help="Optional output path for full-race split raw vs attention GIF.")
     parser.add_argument("--car-idx", type=int, default=0, help="Which car's egocentric camera to record for --full-race-gif.")
+    parser.add_argument(
+        "--steer-deadzone",
+        type=float,
+        default=0.0,
+        help="Optional inference steering deadzone in [0, 1): snaps |steer| < deadzone to 0.0 (default: 0.0 = off).",
+    )
     return parser.parse_args()
 
 
@@ -511,6 +581,7 @@ if __name__ == "__main__":
             track=cli_args.track,
             device_str=cli_args.device,
             deterministic=cli_args.deterministic or True,
+            steer_deadzone=cli_args.steer_deadzone,
         )
     else:
         run_probes(cli_args)

@@ -110,6 +110,7 @@ class MuJoCoRacePOMDP:
         continue_on_crash: bool = True,
         obs_mode: str = "raycast",
         image_size: int = 64,
+        vision_pano: bool = False,
         action_repeat: int = 1,
     ) -> None:
         if num_cars < 2:
@@ -166,8 +167,13 @@ class MuJoCoRacePOMDP:
             raise ValueError(f"Unknown obs_mode '{obs_mode}'. Choose 'raycast' or 'vision'.")
         self.obs_mode = str(obs_mode)
         self.image_size = int(image_size)
+        self.vision_pano = bool(vision_pano)
+        self.image_height = self.image_size
+        self.side_image_width = self.image_size // 2
+        self.image_width = (2 * self.image_size) if self.vision_pano else self.image_size
         self.action_repeat = max(1, int(action_repeat))
         self._renderer: Optional[mujoco.Renderer] = None
+        self._side_renderer: Optional[mujoco.Renderer] = None
 
         default_spd = 5.5 if self.torque_control else 3.8
         self.speed_mean = float(speed_mean) if speed_mean is not None else default_spd
@@ -236,10 +242,16 @@ class MuJoCoRacePOMDP:
         self.obs_dim = self.raycast_obs_dim
         self.act_dim = 2
         self.ego_cam_names: List[str] = [f"{prefix}_ego_cam" for prefix in self.car_prefixes]
+        self.left_cam_names: List[str] = [f"{prefix}_left_cam" for prefix in self.car_prefixes]
+        self.right_cam_names: List[str] = [f"{prefix}_right_cam" for prefix in self.car_prefixes]
         if self.obs_mode == "vision":
             self._renderer = mujoco.Renderer(
-                self.model, height=self.image_size, width=self.image_size
+                self.model, height=self.image_height, width=self.image_size
             )
+            if self.vision_pano:
+                self._side_renderer = mujoco.Renderer(
+                    self.model, height=self.image_height, width=self.side_image_width
+                )
 
         # Cache per-car MuJoCo IDs & qpos/qvel addresses
         self.floor_geom_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
@@ -308,7 +320,7 @@ class MuJoCoRacePOMDP:
         self.last_raycast_obs = np.zeros((self.num_cars, self.raycast_obs_dim), dtype=np.float32)
         self.last_min_wall_dist = np.full((self.num_cars,), self.ray_cutoff, dtype=np.float32)
         self.last_frames_u8 = np.zeros(
-            (self.num_cars, 3, self.image_size, self.image_size), dtype=np.uint8
+            (self.num_cars, 3, self.image_height, self.image_width), dtype=np.uint8
         )
 
         self.reset()
@@ -318,6 +330,9 @@ class MuJoCoRacePOMDP:
         if self._renderer is not None:
             self._renderer.close()
             self._renderer = None
+        if self._side_renderer is not None:
+            self._side_renderer.close()
+            self._side_renderer = None
 
     def _apply_car_speeds(self) -> None:
         """Apply ``self.car_max_speeds`` to each car's aero drag or velocity actuator."""
@@ -469,20 +484,41 @@ class MuJoCoRacePOMDP:
         self.last_raycast_obs = obs
         return obs
 
+    def get_side_rays(self) -> np.ndarray:
+        """Return normalized noisy side flank ray distances ``[N, n_side_rays]`` in ``[0, 1]``."""
+        return self.last_raycast_obs[:, self.n_front_rays : self.n_rays].copy()
+
     def _render_vision_all(self) -> np.ndarray:
-        """Render front-facing egocentric RGB frames ``[N, 3, H, W]`` normalized to ``[0, 1]``."""
+        """Render egocentric RGB frames ``[N, 3, H, W]`` normalized to ``[0, 1]``.
+
+        When ``vision_pano=True``, horizontally stitches ``[Left | Front | Right]``
+        using ``(H, H/2)`` side cams and ``(H, H)`` front cam -> ``[N, 3, H, 2*H]``.
+        """
         if self._renderer is None:
             self._renderer = mujoco.Renderer(
-                self.model, height=self.image_size, width=self.image_size
+                self.model, height=self.image_height, width=self.image_size
+            )
+        if self.vision_pano and self._side_renderer is None:
+            self._side_renderer = mujoco.Renderer(
+                self.model, height=self.image_height, width=self.side_image_width
             )
         frames_u8 = np.zeros(
-            (self.num_cars, 3, self.image_size, self.image_size), dtype=np.uint8
+            (self.num_cars, 3, self.image_height, self.image_width), dtype=np.uint8
         )
         for i in range(self.num_cars):
             if not self.alive[i]:
                 continue
             self._renderer.update_scene(self.data, camera=self.ego_cam_names[i])
-            rgb_hwc = self._renderer.render()  # [H, W, 3] uint8
+            front_hwc = self._renderer.render()  # [H, H, 3] uint8
+            if self.vision_pano:
+                assert self._side_renderer is not None
+                self._side_renderer.update_scene(self.data, camera=self.left_cam_names[i])
+                left_hwc = self._side_renderer.render()  # [H, H/2, 3] uint8
+                self._side_renderer.update_scene(self.data, camera=self.right_cam_names[i])
+                right_hwc = self._side_renderer.render()  # [H, H/2, 3] uint8
+                rgb_hwc = np.concatenate([left_hwc, front_hwc, right_hwc], axis=1)  # [H, 2*H, 3]
+            else:
+                rgb_hwc = front_hwc
             frames_u8[i] = np.transpose(rgb_hwc, (2, 0, 1))  # -> [3, H, W]
         self.last_frames_u8 = frames_u8
         return frames_u8.astype(np.float32) * (1.0 / 255.0)

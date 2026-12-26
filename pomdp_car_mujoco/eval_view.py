@@ -46,6 +46,12 @@ def _load_policy(
     """
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     cfg = ckpt["config"]
+    vision_pano = bool(cfg.get("vision_pano", False))
+    vision_side_dim = int(cfg.get("vision_side_dim", 0))
+    image_size = int(cfg.get("image_size", 64))
+    image_width = int(cfg.get("image_width", 2 * image_size if vision_pano else image_size))
+    raw_grid = cfg.get("vision_grid_size", (8, 16) if vision_pano else 8)
+    vision_grid_size = tuple(raw_grid) if isinstance(raw_grid, (list, tuple)) else int(raw_grid)
     model = TransformerActorCritic(
         obs_dim=int(cfg["obs_dim"]),
         act_dim=int(cfg["act_dim"]),
@@ -56,8 +62,11 @@ def _load_policy(
         gated=bool(cfg.get("gated", False)),
         log_std_min=float(cfg.get("log_std_min", TransformerActorCritic.LOG_STD_MIN)),
         obs_mode=str(cfg.get("obs_mode", "raycast")),
-        image_size=int(cfg.get("image_size", 64)),
+        image_size=image_size,
+        image_width=image_width,
         vision_embed_dim=int(cfg.get("vision_embed_dim", 64)),
+        vision_side_dim=vision_side_dim,
+        vision_grid_size=vision_grid_size,
         detach_critic=bool(cfg.get("detach_critic", False)),
         aux_raycast_dim=0,
         aux_next_latent=False,
@@ -328,6 +337,8 @@ def run_evaluation(args: argparse.Namespace) -> None:
                         deterministic=not args.stochastic,
                     )
                     action = np.clip(act_t[0].cpu().numpy().astype(np.float32), -1.0, 1.0)
+                    if args.steer_deadzone > 0.0 and abs(float(action[1])) < args.steer_deadzone:
+                        action[1] = 0.0
 
                 with lock_ctx():
                     # Re-check inside lock in case GUI Reset happened right before step
@@ -462,6 +473,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-steer", type=float, default=0.60, help="Max steering angle in radians (<= 0.60).")
     parser.add_argument("--grip", type=float, default=1.0, help="Tire friction multiplier (e.g., 0.5 = slippery).")
     parser.add_argument("--motor-power", type=float, default=1.0, help="Drive motor torque multiplier (default: 1.0).")
+    parser.add_argument(
+        "--steer-deadzone",
+        type=float,
+        default=0.0,
+        help="Optional inference steering deadzone in [0, 1): snaps |steer| < deadzone to 0.0 (default: 0.0 = off).",
+    )
     parser.add_argument("--max-steps", type=int, default=600)
     parser.add_argument(
         "--episodes",
