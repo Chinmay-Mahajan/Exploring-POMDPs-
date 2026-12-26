@@ -112,6 +112,8 @@ class MuJoCoRacePOMDP:
         image_size: int = 64,
         vision_pano: bool = False,
         action_repeat: int = 1,
+        shared_renderer: Optional[mujoco.Renderer] = None,
+        shared_side_renderer: Optional[mujoco.Renderer] = None,
     ) -> None:
         if num_cars < 2:
             raise ValueError(f"num_cars must be >= 2, got {num_cars}")
@@ -172,8 +174,10 @@ class MuJoCoRacePOMDP:
         self.side_image_width = self.image_size // 2
         self.image_width = (2 * self.image_size) if self.vision_pano else self.image_size
         self.action_repeat = max(1, int(action_repeat))
-        self._renderer: Optional[mujoco.Renderer] = None
-        self._side_renderer: Optional[mujoco.Renderer] = None
+        self._renderer: Optional[mujoco.Renderer] = shared_renderer
+        self._side_renderer: Optional[mujoco.Renderer] = shared_side_renderer
+        self._owns_renderer: bool = shared_renderer is None
+        self._owns_side_renderer: bool = shared_side_renderer is None
 
         default_spd = 5.5 if self.torque_control else 3.8
         self.speed_mean = float(speed_mean) if speed_mean is not None else default_spd
@@ -245,10 +249,11 @@ class MuJoCoRacePOMDP:
         self.left_cam_names: List[str] = [f"{prefix}_left_cam" for prefix in self.car_prefixes]
         self.right_cam_names: List[str] = [f"{prefix}_right_cam" for prefix in self.car_prefixes]
         if self.obs_mode == "vision":
-            self._renderer = mujoco.Renderer(
-                self.model, height=self.image_height, width=self.image_size
-            )
-            if self.vision_pano:
+            if self._renderer is None:
+                self._renderer = mujoco.Renderer(
+                    self.model, height=self.image_height, width=self.image_size
+                )
+            if self.vision_pano and self._side_renderer is None:
                 self._side_renderer = mujoco.Renderer(
                     self.model, height=self.image_height, width=self.side_image_width
                 )
@@ -326,13 +331,13 @@ class MuJoCoRacePOMDP:
         self.reset()
 
     def close(self) -> None:
-        """Release offscreen MuJoCo renderer resources if allocated."""
-        if self._renderer is not None:
+        """Release offscreen MuJoCo renderer resources if owned by this env."""
+        if self._renderer is not None and self._owns_renderer:
             self._renderer.close()
-            self._renderer = None
-        if self._side_renderer is not None:
+        self._renderer = None
+        if self._side_renderer is not None and self._owns_side_renderer:
             self._side_renderer.close()
-            self._side_renderer = None
+        self._side_renderer = None
 
     def _apply_car_speeds(self) -> None:
         """Apply ``self.car_max_speeds`` to each car's aero drag or velocity actuator."""

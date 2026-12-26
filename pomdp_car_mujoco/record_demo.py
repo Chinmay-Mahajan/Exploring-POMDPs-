@@ -556,9 +556,315 @@ def _write_mp4_and_gif(
         print(f"Saved preview GIF ({len(pil_frames)} frames, {size_mb:.2f} MB) -> {out_gif.resolve()}")
 
 
+def record_four_car_cams_clip(
+    checkpoint: Path,
+    track: str = "split_circuit",
+    seed: int = 0,
+    stride: int = 2,
+    out_mp4: Path = Path("assets/split_circuit_raycast_4cars_cams.mp4"),
+    out_gif: Path = Path("assets/split_circuit_raycast_4cars_cams.gif"),
+    title: str | None = None,
+) -> Dict[str, object]:
+    """Run a 4-car pure-raycast race and record ALL 4 cars' onboard camera feeds +
+    a top-down following camera (with live 3D raycast lasers) into both an HD MP4 and GIF.
+
+    Layout (1280x720):
+        Left  (664x648): Top-Down Following Camera + live 3D raycast beams
+        Right (2x2)    : [ RED Ego Cam (290x290)   | BLUE Ego Cam (290x290)   ]
+                         [ GREEN Ego Cam (290x290) | YELLOW Ego Cam (290x290) ]
+    """
+    device = torch.device("cpu")
+    model, cfg = _load_policy(checkpoint, device)
+    num_cars = 4
+    ctx_len = int(cfg["ctx_len"])
+    reward_scale = float(cfg.get("reward_scale", 1.0))
+    n_rays = int(cfg.get("n_rays", 15))
+    ray_cutoff = float(cfg.get("ray_cutoff", 8.0))
+    side_ray_cutoff = float(cfg.get("side_ray_cutoff", 4.0))
+    torque_control = bool(cfg.get("torque_control", True))
+    max_steps = 2400 if track == "split_circuit" else (1600 if track == "mega_circuit" else 1000)
+
+    env = MuJoCoRacePOMDP(
+        track=track,
+        num_cars=num_cars,
+        n_rays=n_rays,
+        ray_cutoff=ray_cutoff,
+        side_ray_cutoff=side_ray_cutoff,
+        target_laps=1,
+        max_steps=max_steps,
+        start_mode="demo",
+        sensor_noise=True,
+        torque_control=torque_control,
+        speed_mean=float(cfg.get("speed_mean", 5.5)),
+        speed_std=float(cfg.get("speed_std", 0.75)),
+        continue_on_crash=True,
+        obs_mode="raycast",
+    )
+
+    W, H = 1280, 720
+    top_bar_h = 44
+    pad = 8
+    mid_gap = 12
+    row_hdr_h = 28
+    panel_sz = 290
+    td_w = 664
+    td_h = 2 * (row_hdr_h + panel_sz) + mid_gap  # 648
+    td_x, td_y = pad, top_bar_h + pad
+    right_x = td_x + td_w + mid_gap
+
+    td_renderer = mujoco.Renderer(env.model, height=td_h, width=td_w)
+    ego_renderer = mujoco.Renderer(env.model, height=panel_sz, width=panel_sz)
+    td_cam = mujoco.MjvCamera()
+    td_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    td_cam.elevation = -72.0
+    td_cam.azimuth = 90.0
+    td_cam.distance = 26.0
+
+    f_title = _load_font(18, bold=True)
+    f_hdr = _load_font(13, bold=True)
+    f_badge = _load_font(14, bold=True)
+    f_banner = _load_font(22, bold=True)
+
+    ctx_buf = ContextWindowBuffer(num_cars, ctx_len, model.obs_dim, model.act_dim)
+    obs, info = env.reset(seed=seed)
+    prev_act = np.zeros((num_cars, 2), dtype=np.float32)
+    prev_rew = np.zeros((num_cars,), dtype=np.float32)
+
+    cars0 = info["true_state"]["cars"]
+    cam_lookat = np.array([
+        float(np.mean([c["x"] for c in cars0])),
+        float(np.mean([c["y"] for c in cars0])),
+        0.2,
+    ], dtype=np.float64)
+    cam_dist = 26.0
+
+    car_accents = [
+        (248, 113, 113),  # RED
+        (96, 165, 250),   # BLUE
+        (74, 222, 128),   # GREEN
+        (250, 204, 21),   # YELLOW
+    ]
+    last_ego_rgb: List[Optional[np.ndarray]] = [None] * num_cars
+    last_stats: List[Tuple[float, float, float, float]] = [(0.0, 0.0, 0.0, 0.0)] * num_cars
+
+    short_name = checkpoint.parent.name.replace("checkpoints_race_", "")
+    header_title = title if title else f"Pure Raycast GTrXL-PPO ({short_name})"
+    stride = max(1, int(stride))
+    fps = int(round(1.0 / (env.dt * stride)))  # dt=0.05, stride=2 -> 10 fps exact 1.0x real-time
+
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    writer = imageio.get_writer(
+        str(out_mp4),
+        fps=fps,
+        codec="libx264",
+        quality=8,
+        pixelformat="yuv420p",
+        macro_block_size=16,
+    )
+    gif_frames: List[Image.Image] = []
+    mp4_count = 0
+
+    try:
+        for step in range(1, max_steps + 1):
+            ctx_buf.push_token(obs, prev_act, prev_rew)
+            toks_t, dones_t = ctx_buf.get_tensors(device)
+            with torch.no_grad():
+                act_t, _, _, _ = model.act(toks_t, dones_t, deterministic=True)
+            acts = np.clip(act_t.cpu().numpy().astype(np.float32), -1.0, 1.0)
+
+            obs, rews, term, trunc, info = env.step(acts)
+            done = term | trunc
+            ctx_buf.mark_step_done((done | (~env.alive)).astype(np.float32))
+            prev_act = np.where((done | (~env.alive))[:, None], 0.0, acts)
+            prev_rew = np.where(done | (~env.alive), 0.0, rews * reward_scale)
+
+            race_over = bool(info.get("race_over", False))
+            if (step - 1) % stride != 0 and not race_over:
+                continue
+
+            cars_now = info["true_state"]["cars"]
+            progs_now = np.array([float(p) for p in info["progress_m"]], dtype=np.float32)
+
+            # Render crisp onboard F1 T-cam feeds for all ALIVE cars
+            for ci in range(num_cars):
+                pct = min(100.0, 100.0 * float(progs_now[ci]) / env.target_race_dist)
+                if env.alive[ci]:
+                    ego_renderer.update_scene(env.data, camera=env.ego_cam_names[ci])
+                    last_ego_rgb[ci] = ego_renderer.render().copy()
+                    last_stats[ci] = (
+                        float(cars_now[ci]["forward_speed"]),
+                        pct,
+                        float(acts[ci, 0]),
+                        float(acts[ci, 1]),
+                    )
+                else:
+                    spd, _, th, st = last_stats[ci]
+                    last_stats[ci] = (spd, pct, th, st)
+
+            # Smooth top-down follow camera (tracks leading pack)
+            alive_ids = [ci for ci in range(num_cars) if env.alive[ci]]
+            if alive_ids:
+                leader = max(alive_ids, key=lambda idx: float(progs_now[idx]))
+                # Include alive cars within 22m of leader for dynamic framing
+                near_pack = [
+                    ci for ci in alive_ids
+                    if math.hypot(cars_now[ci]["x"] - cars_now[leader]["x"], cars_now[ci]["y"] - cars_now[leader]["y"]) <= 22.0
+                ]
+                xs = [cars_now[ci]["x"] for ci in near_pack]
+                ys = [cars_now[ci]["y"] for ci in near_pack]
+                tgt_xy = np.array([float(np.mean(xs)), float(np.mean(ys)), 0.2], dtype=np.float64)
+                spread = float(math.hypot(max(xs) - min(xs), max(ys) - min(ys)))
+                tgt_dist = float(np.clip(20.0 + 0.9 * spread, 22.0, 36.0))
+            else:
+                tgt_xy = cam_lookat.copy()
+                tgt_dist = cam_dist
+
+            cam_lookat = 0.80 * cam_lookat + 0.20 * tgt_xy
+            cam_dist = 0.86 * cam_dist + 0.14 * tgt_dist
+            td_cam.lookat[:] = cam_lookat
+            td_cam.distance = cam_dist
+
+            td_renderer.update_scene(env.data, camera=td_cam)
+            _inject_race_rays(td_renderer.scene, env)
+            td_rgb = td_renderer.render()
+
+            # Compose 1280x720 frame
+            canvas = Image.new("RGB", (W, H), (15, 23, 42))
+            draw = ImageDraw.Draw(canvas)
+
+            # Header bar
+            draw.rectangle([(0, 0), (W, top_bar_h)], fill=(30, 41, 59))
+            order = sorted(range(num_cars), key=lambda idx: -float(progs_now[idx]))
+            lead_name = env.car_names[order[0]]
+            gap_m = float(progs_now[order[0]] - progs_now[order[1]])
+            draw.text(
+                (pad + 4, 12),
+                f"{header_title}   |   {track} ({env.track_geom.total_length:.1f} m, seed={seed})",
+                fill=(248, 250, 252),
+                font=f_title,
+            )
+            draw.text(
+                (W - 430, 12),
+                f"t = {step * env.dt:5.1f}s   |   Lead: {lead_name} (+{gap_m:4.1f}m)   |   Overtakes: {info.get('clean_overtakes', 0)}",
+                fill=(125, 211, 252),
+                font=f_badge,
+            )
+
+            # Left: Top-Down Following Camera
+            canvas.paste(Image.fromarray(td_rgb), (td_x, td_y))
+            draw.rectangle([(td_x, td_y), (td_x + td_w - 1, td_y + td_h - 1)], outline=(71, 85, 105), width=2)
+            draw.rectangle([(td_x + 10, td_y + 10), (td_x + 415, td_y + 38)], fill=(15, 23, 42))
+            draw.text(
+                (td_x + 18, td_y + 16),
+                "TOP-DOWN FOLLOW CAM  (21 Live Raycast Beams)",
+                fill=(241, 245, 249),
+                font=f_badge,
+            )
+
+            # Right 2x2: ALL 4 cars' onboard F1 T-cam feeds
+            for ci in range(num_cars):
+                row = ci // 2
+                col = ci % 2
+                x0 = right_x + col * (panel_sz + pad)
+                y_hdr = td_y + row * (row_hdr_h + panel_sz + mid_gap)
+                y_img = y_hdr + row_hdr_h
+                rank = 1 + int(np.sum(progs_now > progs_now[ci]))
+                spd, pct, th, st = last_stats[ci]
+                is_alive = bool(env.alive[ci])
+                tag = f"P{rank}" if is_alive else "DNF"
+                name = env.car_names[ci]
+
+                draw.text(
+                    (x0 + 2, y_hdr + 6),
+                    f"{name} ({tag}) | v={spd:+4.1f}m/s  Lap:{pct:5.1f}%",
+                    fill=car_accents[ci] if is_alive else (148, 163, 184),
+                    font=f_hdr,
+                )
+                if last_ego_rgb[ci] is not None:
+                    img_u8 = last_ego_rgb[ci]
+                    if not is_alive:
+                        img_u8 = (img_u8.astype(np.float32) * 0.38).astype(np.uint8)
+                    canvas.paste(Image.fromarray(img_u8), (x0, y_img))
+                    draw.rectangle(
+                        [(x0, y_img), (x0 + panel_sz - 1, y_img + panel_sz - 1)],
+                        outline=car_accents[ci] if is_alive else (71, 85, 105),
+                        width=2 if is_alive else 1,
+                    )
+                    if not is_alive:
+                        bx, by = x0 + panel_sz // 2, y_img + panel_sz // 2
+                        draw.rectangle([(bx - 62, by - 16), (bx + 62, by + 16)], fill=(185, 28, 28))
+                        draw.text((bx - 48, by - 8), "DNF (CRASH)", fill=(255, 255, 255), font=f_badge)
+
+            if race_over:
+                bx, by = td_x + td_w // 2, td_y + td_h // 2
+                if info.get("winner") is not None:
+                    draw.rectangle([(bx - 215, by - 28), (bx + 215, by + 28)], fill=(16, 185, 129))
+                    draw.text(
+                        (bx - 190, by - 12),
+                        f"FINISH! 1ST PLACE: {info['winner']} ({step * env.dt:.1f}s)",
+                        fill=(255, 255, 255),
+                        font=f_banner,
+                    )
+                else:
+                    draw.rectangle([(bx - 190, by - 28), (bx + 190, by + 28)], fill=(185, 28, 28))
+                    draw.text((bx - 165, by - 12), "RACE OVER (ALL DNF)", fill=(255, 255, 255), font=f_banner)
+
+            frame_np = np.asarray(canvas, dtype=np.uint8)
+            writer.append_data(frame_np)
+            mp4_count += 1
+
+            # Store every 2nd rendered frame for a smooth 5 fps 1.0x real-time 640x360 GIF
+            if (mp4_count - 1) % 2 == 0 or race_over:
+                small = canvas.resize((640, 360), Image.Resampling.LANCZOS).quantize(colors=96)
+                gif_frames.append(small)
+
+            if race_over:
+                for _ in range(fps * 2):
+                    writer.append_data(frame_np)
+                    mp4_count += 1
+                for _ in range(max(6, fps)):
+                    gif_frames.append(gif_frames[-1])
+                break
+    finally:
+        writer.close()
+        td_renderer.close()
+        ego_renderer.close()
+        env.close()
+
+    mp4_mb = out_mp4.stat().st_size / (1024 * 1024)
+    print(f"Saved 4-car cams MP4 ({mp4_count} frames @ {fps}fps, {mp4_mb:.2f} MB) -> {out_mp4.resolve()}")
+
+    gif_mb = 0.0
+    if out_gif is not None and gif_frames:
+        out_gif.parent.mkdir(parents=True, exist_ok=True)
+        gif_dur_ms = int(round((2.0 / fps) * 1000))  # 200ms = 5 fps exact 1.0x real-time
+        gif_frames[0].save(
+            str(out_gif),
+            save_all=True,
+            append_images=gif_frames[1:],
+            duration=gif_dur_ms,
+            loop=0,
+            optimize=True,
+        )
+        gif_mb = out_gif.stat().st_size / (1024 * 1024)
+        print(f"Saved 4-car cams GIF ({len(gif_frames)} frames @ {1000//gif_dur_ms}fps, {gif_mb:.2f} MB) -> {out_gif.resolve()}")
+
+    return {
+        "mp4_frames": mp4_count,
+        "mp4_mb": round(mp4_mb, 2),
+        "gif_frames": len(gif_frames),
+        "gif_mb": round(gif_mb, 2),
+        "winner": info.get("winner"),
+        "time_s": round(step * env.dt, 2),
+        "alive": int(np.sum(env.alive)),
+        "overtakes": int(info.get("clean_overtakes", 0)),
+    }
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Render HD MuJoCo MP4 & GIF demos.")
     parser.add_argument("--showcase", action="store_true", help="Record full multi-clip showcase reel.")
+    parser.add_argument("--four-car-cams", action="store_true", help="Record 1280x720 5-panel MP4 & GIF: Top-Down Follow Cam + ALL 4 cars' onboard F1 T-cam feeds.")
     parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint for single-race clip.")
     parser.add_argument("--track", type=str, default="mega_circuit", choices=list(RACE_TRACK_PRESETS.keys()))
     parser.add_argument("--num-cars", type=int, default=4)
@@ -576,6 +882,17 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.four_car_cams:
+        ckpt = Path(args.checkpoint) if args.checkpoint else Path("checkpoints_race_mega_v2_4cars/best_race_model.pt")
+        record_four_car_cams_clip(
+            checkpoint=ckpt,
+            track=args.track,
+            seed=args.seed,
+            stride=args.stride,
+            out_mp4=Path(args.out),
+            out_gif=Path(args.gif) if args.gif else None,
+        )
+        return
     all_frames: List[np.ndarray] = []
     gif_source: Optional[List[np.ndarray]] = None
 

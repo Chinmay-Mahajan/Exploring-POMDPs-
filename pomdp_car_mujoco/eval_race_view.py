@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import matplotlib.cm as cm
 import mujoco
 import mujoco.viewer
 import numpy as np
@@ -107,6 +108,190 @@ def _render_race_rays(
                     rgba,
                 )
                 scn.ngeom += 1
+
+
+def _render_vit_attention_hud(
+    viewer: Any,
+    env: MuJoCoRacePOMDP,
+    attn_maps: Optional[np.ndarray],
+    cam_ids: List[int],
+    default_car_idx: int = 0,
+    alpha_scale: float = 0.52,
+) -> None:
+    """Project live ViT ``[CLS]``-to-patch attention inside the active render camera.
+
+    Renders a translucent ``grid_h x grid_w`` self-lit AR heatmap plane floating
+    ``0.35 m`` in front of the car's ``ego_cam`` (matching its exact ``fovy`` and
+    aspect ratio). Does NOT affect the policy's own offscreen camera input.
+
+    Auto-follows whichever car's fixed onboard camera the user switches to via
+    ``[`` / ``]``; in Free overview mode, projects onto ``default_car_idx``.
+    """
+    if attn_maps is None:
+        return
+
+    # Auto-detect if user is looking through a specific car's onboard ego camera
+    active_car = int(np.clip(default_car_idx, 0, env.num_cars - 1))
+    if viewer.cam.type == mujoco.mjtCamera.mjCAMERA_FIXED:
+        for idx, cid in enumerate(cam_ids):
+            if int(viewer.cam.fixedcamid) == cid:
+                active_car = idx
+                break
+
+    if not env.alive[active_car]:
+        return
+
+    cam_id = cam_ids[active_car]
+    if cam_id < 0:
+        return
+
+    scn = viewer.user_scn
+    attn_hw = attn_maps[active_car]  # [grid_h, grid_w]
+    grid_h, grid_w = attn_hw.shape
+    a_min, a_max = float(attn_hw.min()), float(attn_hw.max())
+    a_norm = (attn_hw - a_min) / max(a_max - a_min, 1e-8)
+
+    cam_pos = env.data.cam_xpos[cam_id].astype(np.float64)
+    cam_mat = env.data.cam_xmat[cam_id].reshape(3, 3).astype(np.float64)
+    cam_mat_flat = cam_mat.flatten()
+    x_cam = cam_mat[:, 0]   # right
+    y_cam = cam_mat[:, 1]   # up
+    z_cam = cam_mat[:, 2]   # backward (-z_cam is camera forward)
+
+    # Distance safely beyond znear (~0.05-0.12 m) and closer than track walls (>0.5 m)
+    d = 0.35
+    fovy_deg = float(env.model.cam_fovy[cam_id])
+    half_h = d * math.tan(math.radians(0.5 * fovy_deg))
+    half_w = half_h * (float(env.image_width) / max(float(env.image_height), 1.0))
+
+    tile_hx = half_w / float(grid_w)
+    tile_hy = half_h / float(grid_h)
+    tile_size = np.array([tile_hx * 0.98, tile_hy * 0.98, 0.0006], dtype=np.float64)
+    plane_center = cam_pos - d * z_cam
+
+    for r in range(grid_h):
+        v = (0.5 - (r + 0.5) / float(grid_h)) * 2.0 * half_h
+        for c in range(grid_w):
+            if scn.ngeom + 1 >= scn.maxgeom:
+                break
+            val = float(a_norm[r, c])
+            rgb = cm.inferno(val)[:3]
+            alpha = 0.04 + alpha_scale * (val ** 1.15)
+            rgba = np.array([rgb[0], rgb[1], rgb[2], alpha], dtype=np.float32)
+
+            u = ((c + 0.5) / float(grid_w) - 0.5) * 2.0 * half_w
+            pos = plane_center + u * x_cam + v * y_cam
+
+            g = scn.geoms[scn.ngeom]
+            mujoco.mjv_initGeom(
+                g, mujoco.mjtGeom.mjGEOM_BOX, tile_size, pos, cam_mat_flat, rgba
+            )
+            g.emission = 0.85
+            scn.ngeom += 1
+
+    # Crisp 4-edge border around the exact ViT square/pano field of view
+    if scn.ngeom + 4 < scn.maxgeom:
+        corners = [
+            plane_center - half_w * x_cam + half_h * y_cam,  # top-left
+            plane_center + half_w * x_cam + half_h * y_cam,  # top-right
+            plane_center + half_w * x_cam - half_h * y_cam,  # bottom-right
+            plane_center - half_w * x_cam - half_h * y_cam,  # bottom-left
+        ]
+        border_rgba = np.array([0.99, 0.73, 0.45, 0.80], dtype=np.float32)
+        eye3 = np.eye(3, dtype=np.float64).flatten()
+        for k in range(4):
+            g_b = scn.geoms[scn.ngeom]
+            mujoco.mjv_initGeom(
+                g_b, mujoco.mjtGeom.mjGEOM_LINE, np.zeros(3), np.zeros(3), eye3, border_rgba
+            )
+            mujoco.mjv_connector(g_b, mujoco.mjtGeom.mjGEOM_LINE, 2.0, corners[k], corners[(k + 1) % 4])
+            g_b.emission = 0.90
+            scn.ngeom += 1
+
+
+class _HumanCarController:
+    """Thread-safe Arrow-key manual car controller for ``mujoco.viewer.launch_passive``.
+
+    Uses zero-conflict GLFW Arrow keys (avoiding MuJoCo's built-in ``W`` wireframe,
+    ``I`` inertia, ``J`` joints shortcuts) with smooth hold-and-decay tailored to
+    macOS key-repeat latency (~0.40 s initial repeat delay):
+        - Up Arrow    (265): Throttle forward (+0.95)
+        - Down Arrow  (264): Brake / Reverse (-0.85)
+        - Left Arrow  (263): Steer left (+0.85)
+        - Right Arrow (262): Steer right (-0.85)
+        - X key            : Instant coast & center steering
+    """
+
+    def __init__(self, throttle_hold_s: float = 0.48, steer_hold_s: float = 0.36) -> None:
+        self._lock = threading.Lock()
+        self._throttle_hold_s = float(throttle_hold_s)
+        self._steer_hold_s = float(steer_hold_s)
+        self._last_up = -1e9
+        self._last_down = -1e9
+        self._last_left = -1e9
+        self._last_right = -1e9
+        self._throttle = 0.0
+        self._steer = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_up = self._last_down = self._last_left = self._last_right = -1e9
+            self._throttle = 0.0
+            self._steer = 0.0
+
+    def on_key(self, keycode: int) -> bool:
+        now = time.perf_counter()
+        with self._lock:
+            if keycode == 265:  # GLFW_KEY_UP
+                self._last_up = now
+                self._last_down = -1e9
+                return True
+            if keycode == 264:  # GLFW_KEY_DOWN
+                self._last_down = now
+                self._last_up = -1e9
+                return True
+            if keycode == 263:  # GLFW_KEY_LEFT
+                self._last_left = now
+                self._last_right = -1e9
+                return True
+            if keycode == 262:  # GLFW_KEY_RIGHT
+                self._last_right = now
+                self._last_left = -1e9
+                return True
+            if keycode in (ord("X"), ord("x")):
+                self._last_up = self._last_down = self._last_left = self._last_right = -1e9
+                self._throttle = 0.0
+                self._steer = 0.0
+                return True
+        return False
+
+    def get_action(self) -> np.ndarray:
+        now = time.perf_counter()
+        with self._lock:
+            up_active = (now - self._last_up) < self._throttle_hold_s
+            down_active = (now - self._last_down) < self._throttle_hold_s
+            left_active = (now - self._last_left) < self._steer_hold_s
+            right_active = (now - self._last_right) < self._steer_hold_s
+
+            if up_active:
+                self._throttle = min(0.95, max(0.55, self._throttle + 0.25))
+            elif down_active:
+                self._throttle = max(-0.85, min(-0.55, self._throttle - 0.25))
+            else:
+                self._throttle *= 0.72
+                if abs(self._throttle) < 0.04:
+                    self._throttle = 0.0
+
+            if left_active:
+                self._steer = min(0.90, max(0.35, self._steer + 0.30))
+            elif right_active:
+                self._steer = max(-0.90, min(-0.35, self._steer - 0.30))
+            else:
+                self._steer *= 0.45
+                if abs(self._steer) < 0.05:
+                    self._steer = 0.0
+
+            return np.array([self._throttle, self._steer], dtype=np.float32)
 
 
 def _format_race_telemetry(
@@ -319,11 +504,61 @@ def run_race_eval(args: argparse.Namespace) -> None:
 
     ctx_obs_dim = red_model.obs_dim if red_model is not None else env.obs_dim
     ctx_buf = ContextWindowBuffer(num_envs=num_cars, ctx_len=ctx_len, obs_dim=ctx_obs_dim, act_dim=env.act_dim)
+
+    # Interactive features (all opt-in via CLI flags)
+    show_attention = bool(args.show_attention)
+    if show_attention and obs_mode != "vision":
+        print("[Note] --show-attention requires a vision-mode checkpoint; disabling attention HUD.")
+        show_attention = False
+    attention_car = int(np.clip(args.attention_car, 0, num_cars - 1))
+    pause_enabled = bool(args.allow_pause or args.start_paused)
+    human_car: Optional[int] = None
+    if args.human_car is not None:
+        if not (0 <= args.human_car < num_cars):
+            raise ValueError(f"--human-car ({args.human_car}) must be in [0, {num_cars - 1}]")
+        human_car = int(args.human_car)
+
+    ego_cam_ids = [
+        mujoco.mj_name2id(env.model, mujoco.mjtObj.mjOBJ_CAMERA, name)
+        for name in env.ego_cam_names
+    ]
+
+    interactive_notes: List[str] = []
+    if show_attention:
+        interactive_notes.append(f"ViT Attention HUD=ON (default {env.car_names[attention_car]}, follows '['/']' cam)")
+    if pause_enabled:
+        interactive_notes.append("Pause=ON (Space/P to pause, '.' or N to step 1 frame)")
+    if human_car is not None:
+        interactive_notes.append(
+            f"Human={env.car_names[human_car]} (Arrows: ↑ Gas, ↓ Brake/Rev, ←/→ Steer, X Coast)"
+        )
+    if interactive_notes:
+        print(" Interactive: " + " | ".join(interactive_notes))
+
     reset_requested = threading.Event()
+    paused_event = threading.Event()
+    if args.start_paused:
+        paused_event.set()
+    single_step_requested = threading.Event()
+    human_ctrl = _HumanCarController() if human_car is not None else None
 
     def _on_key(keycode: int) -> None:
         if keycode in (259, ord("R"), ord("r")):
             reset_requested.set()
+            return
+        if pause_enabled and keycode in (32, ord("P"), ord("p")):
+            if paused_event.is_set():
+                paused_event.clear()
+                print("  [RESUMED]")
+            else:
+                paused_event.set()
+                print("  [PAUSED — press Space/P to resume, '.' or N to step 1 frame]")
+            return
+        if pause_enabled and paused_event.is_set() and keycode in (ord("."), ord("N"), ord("n")):
+            single_step_requested.set()
+            return
+        if human_ctrl is not None:
+            human_ctrl.on_key(keycode)
 
     def _run_races(viewer: Optional[Any]) -> None:
         win_counts: Dict[str, int] = {name: 0 for name in env.car_names}
@@ -331,6 +566,7 @@ def run_race_eval(args: argparse.Namespace) -> None:
         lock_ctx = viewer.lock if viewer is not None else contextlib.nullcontext
         total_eps = args.episodes
         ep = 0
+        last_attn_maps: Optional[np.ndarray] = None
 
         while total_eps == 0 or ep < total_eps:
             if viewer is not None and not viewer.is_running():
@@ -340,6 +576,10 @@ def run_race_eval(args: argparse.Namespace) -> None:
             ep_seed = None if args.seed is None else (args.seed + ep)
 
             def _do_reset(seed_val: Optional[int], reason: str = "") -> Tuple[np.ndarray, Dict[str, Any]]:
+                nonlocal last_attn_maps
+                last_attn_maps = None
+                if human_ctrl is not None:
+                    human_ctrl.reset()
                 with lock_ctx():
                     o, inf = env.reset(seed=seed_val)
                     if viewer is not None:
@@ -349,7 +589,8 @@ def run_race_eval(args: argparse.Namespace) -> None:
                 ep_label = f"{ep}" if total_eps == 0 else f"{ep}/{total_eps}"
                 prefix = f"[{reason}] " if reason else ""
                 grid_str = ", ".join(
-                    f"{c['name']}({c['max_speed']:.1f}m/s)" for c in inf["true_state"]["cars"]
+                    f"{c['name']}{'[HUMAN]' if idx == human_car else ''}({c['max_speed']:.1f}m/s)"
+                    for idx, c in enumerate(inf["true_state"]["cars"])
                 )
                 print(f"\n--- {prefix}Race {ep_label} ({args.start_mode}, {num_cars} cars) | {grid_str} ---")
                 return o, inf
@@ -358,10 +599,14 @@ def run_race_eval(args: argparse.Namespace) -> None:
                 all_pts = np.vstack([env.track_geom.left_loop, env.track_geom.right_loop])
                 span = float(max(np.ptp(all_pts[:, 0]), np.ptp(all_pts[:, 1])))
                 with viewer.lock():
-                    viewer.cam.lookat[:] = [0.0, 0.0, 0.2]
-                    viewer.cam.distance = max(34.0, span * 1.15)
-                    viewer.cam.elevation = -62.0
-                    viewer.cam.azimuth = 90.0
+                    if show_attention and ego_cam_ids[attention_car] >= 0:
+                        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
+                        viewer.cam.fixedcamid = ego_cam_ids[attention_car]
+                    else:
+                        viewer.cam.lookat[:] = [0.0, 0.0, 0.2]
+                        viewer.cam.distance = max(34.0, span * 1.15)
+                        viewer.cam.elevation = -62.0
+                        viewer.cam.azimuth = 90.0
 
             obs, info = _do_reset(ep_seed)
             prev_action = np.zeros((num_cars, 2), dtype=np.float32)
@@ -373,6 +618,27 @@ def run_race_eval(args: argparse.Namespace) -> None:
             while step < max_steps:
                 if viewer is not None and not viewer.is_running():
                     break
+
+                # Interactive pause loop (keeps camera orbit, '['/']' cam switch & attention HUD live!)
+                if pause_enabled and paused_event.is_set() and not single_step_requested.is_set():
+                    while paused_event.is_set() and not single_step_requested.is_set():
+                        if viewer is not None and not viewer.is_running():
+                            break
+                        if reset_requested.is_set():
+                            break
+                        if viewer is not None:
+                            with lock_ctx():
+                                _render_race_rays(viewer, env, obs, show_mode=args.rays)
+                                if show_attention:
+                                    _render_vit_attention_hud(
+                                        viewer, env, last_attn_maps, ego_cam_ids, attention_car
+                                    )
+                                viewer.sync()
+                        time.sleep(0.025)
+                    if viewer is not None and not viewer.is_running():
+                        break
+                if single_step_requested.is_set():
+                    single_step_requested.clear()
 
                 gui_reset = viewer is not None and float(env.data.time) < prev_sim_time - 1e-6
                 if reset_requested.is_set() or gui_reset:
@@ -395,8 +661,13 @@ def run_race_eval(args: argparse.Namespace) -> None:
                     if obs_mode == "vision":
                         with torch.no_grad():
                             f_t = torch.as_tensor(obs, dtype=torch.float32, device=device)
-                            e_t, _ = red_model.encode_vision(f_t, return_attn=False)
+                            e_t, vit_attn = red_model.encode_vision(f_t, return_attn=show_attention)
                             obs_in = e_t.cpu().numpy().astype(np.float32)
+                            if show_attention and vit_attn is not None and red_model.vision_encoder is not None:
+                                gh = red_model.vision_encoder.grid_h
+                                gw = red_model.vision_encoder.grid_w
+                                cls_p = vit_attn[:, :, 0, 1:].mean(dim=1).cpu().numpy()
+                                last_attn_maps = cls_p.reshape(num_cars, gh, gw)
                         if red_model.vision_side_dim > 0:
                             obs_in = np.concatenate([obs_in, env.get_side_rays()], axis=-1)
                     else:
@@ -421,6 +692,9 @@ def run_race_eval(args: argparse.Namespace) -> None:
                             np.abs(actions[:, 1]) < args.steer_deadzone, 0.0, actions[:, 1]
                         )
 
+                if human_car is not None and human_ctrl is not None:
+                    actions[human_car] = human_ctrl.get_action()
+
                 with lock_ctx():
                     if viewer is not None and float(env.data.time) < prev_sim_time - 1e-6:
                         reset_requested.set()
@@ -430,6 +704,10 @@ def run_race_eval(args: argparse.Namespace) -> None:
                     prev_sim_time = float(env.data.time)
                     if viewer is not None:
                         _render_race_rays(viewer, env, obs, show_mode=args.rays)
+                        if show_attention:
+                            _render_vit_attention_hud(
+                                viewer, env, last_attn_maps, ego_cam_ids, attention_car
+                            )
                         viewer.sync()
 
                 done_arr = terminated | truncated
@@ -586,6 +864,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slowmo", type=float, default=1.0)
     parser.add_argument("--print-every", type=int, default=15)
     parser.add_argument("--rays", type=str, default="all", choices=["all", "both", "red", "blue", "none"])
+    # Optional interactive viewer features
+    parser.add_argument(
+        "--show-attention",
+        action="store_true",
+        help="Project live ViT [CLS]-to-patch attention heatmap inside the car's render camera (vision checkpoints).",
+    )
+    parser.add_argument(
+        "--attention-car",
+        type=int,
+        default=0,
+        help="Default car index for --show-attention (0=RED, 1=BLUE, ...; auto-follows '['/']' onboard cams).",
+    )
+    parser.add_argument(
+        "--allow-pause",
+        action="store_true",
+        help="Enable pausing/resuming simulation time with Space or P (and single-stepping with '.' or N).",
+    )
+    parser.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Start the interactive viewer paused (implies --allow-pause).",
+    )
+    parser.add_argument(
+        "--human-car",
+        type=int,
+        default=None,
+        help="Manually drive car index (0=RED, 1=BLUE, ...) with Arrow keys (↑ Gas, ↓ Brake/Rev, ←/→ Steer, X Coast).",
+    )
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     return parser.parse_args()

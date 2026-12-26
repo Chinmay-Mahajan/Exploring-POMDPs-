@@ -4,28 +4,41 @@ A pure-PyTorch reinforcement learning project (zero black-box RL libraries) that
 
 The project progresses across three phases:
 * **Phase 1 — Single-Car POMDP Obstacle Navigation:** Navigating around static obstacles to a goal beacon using only noisy forward rangefinders and egocentric goal bearings (**100% goal success**).
-* **Phase 2 — $N$-Car Competitive Self-Play Racing (Raycast):** 2 to 6+ cars racing head-to-head on closed-loop circuits—including variable-width roads, tight chicanes, and equal-difficulty branching forks—using a **single shared GTrXL policy** with decentralized per-car execution (**97.5–100% clean finishes, 5% DNF rate, and 7+ clean overtakes per race**).
-* **Phase 3 — Pixels-Only Vision Racing (Hybrid ViT + JEPA EMA + GTrXL):** Swapping raycasts completely for **raw `64×64` egocentric RGB camera frames** (zero raycasts, zero lookahead cues!) trained end-to-end with a **Hybrid ViT → GTrXL** backbone, **JEPA EMA next-latent cosine supervision + VICReg variance regularization**, detached critic, and 3-group gradient clipping (**100% deterministic lap finishes across 8/8 seeds, `15.1 s` laps with overtaking, and temporal speed $R^2 = 0.73$**).
+* **Phase 2 — $N$-Car Competitive Self-Play Racing (Pure Raycast):** 2 to 6+ cars racing head-to-head on closed-loop circuits—including variable-width roads, tight chicanes, and equal-difficulty branching forks—using a **single shared GTrXL policy** with decentralized per-car execution (**97.5–100% clean finishes on `mega_circuit`, 16/16 (100%) zero-shot clean wins on unseen `split_circuit`**, and `4–7+` clean overtakes per race).
+* **Phase 3 — Egocentric Vision Racing (Hybrid ViT + JEPA EMA + GTrXL):**
+  * **Pure CV (`64×64` Front Camera Only, Zero Raycasts):** `HybridViTEncoder` → `GTrXL`, trained end-to-end with **JEPA EMA next-latent cosine supervision + VICReg variance regularization**, detached critic, and 3-group independent gradient clipping (**8/8 clean finishes on `grand_prix`**, `15.1 s` laps, temporal speed $R^2 = 0.73$, and a **100% zero-shot winning lap on unseen `split_circuit`**).
+  * **Vision + 6 Side Blind-Spot Rays (`--vision-side-rays`):** Adds 6 noisy door-mounted ultrasonic distance rays (`±75°, ±90°, ±105°`, `4.0 m` cutoff) via a modality-aligned `side_encoder` (`LayerNorm(16)`) at **`0%` extra render cost (`2.65×` faster than 3-cam panorama)**, eliminating early Turn-1 crashes (`0/10` vs. `5/10` for pure CV on unseen `split_circuit`).
 
 ---
 
 ## Visual Demos
 
-### Pixels-Only Vision Racing — Full-Lap Ego Camera vs. ViT Attention Overlay
-Full-lap onboard camera feed (`grand_prix`, `15.1 s` winning lap with live overtake, **zero raycasts**): **Left** = raw `64×64` egocentric RGB camera; **Right** = last-layer `HybridViTEncoder` `[CLS]`-to-patch attention heatmap showing the ViT ignoring the sky and locking onto apex curbs, lane lines, and rival cars:
+### 1. Zero-Shot `split_circuit` (280.4 m) — 5-Panel Broadcast MP4s & 4-Panel Attention GIFs
 
-**P1 Winner Perspective (`RED`, seed 13 — clean overtake to 1st place):**
+| Model / Sensor Suite | 1280×720 5-Panel HD MP4 (Top-Down + All Cars' FOV) | Full-Race Multi-Panel GIF | Result on Unseen `split_circuit` |
+|---|---|---|---|
+| **Pure Raycast (`mega_v2_4cars`, 4 cars)** | [split_circuit_raycast_4cars_cams.mp4](assets/split_circuit_raycast_4cars_cams.mp4) (`57 s`, `26 MB`) | [split_circuit_raycast_4cars_cams.gif](assets/split_circuit_raycast_4cars_cams.gif) | **16/16 (100%) clean wins**; `seed=0`: 3-car photo finish (`100% / 97.5% / 96.3%`, 4 overtakes) |
+| **Pure CV Front Cam Only (`jepa_v3`, iter 625)** | [split_circuit_vision_pure_cv_broadcast.mp4](assets/split_circuit_vision_pure_cv_broadcast.mp4) (`52 s`, `17 MB`) | [split_circuit_vision_pure_cv_4panel.gif](assets/split_circuit_vision_pure_cv_4panel.gif) | `seed=3`: **100% zero-shot win (`50.4 s`, 2/2 alive)**; bimodal across seeds (`5/10` early Turn-1 crash) |
+| **Vision + 6 Side Rays (Colab, iter 191)** | [split_circuit_vision_sideray_broadcast.mp4](assets/split_circuit_vision_sideray_broadcast.mp4) (`45 s`, `17 MB`) | [split_circuit_vision_sideray_4panel.gif](assets/split_circuit_vision_sideray_4panel.gif) | **`0/10` early Turn-1 crashes**; `9/10` reach `48.4%` with overtakes (still early in training) |
 
-![Full-Lap Egocentric Camera vs ViT Attention Overlay — P1](assets/vision_ego_attention.gif)
+**4-Car Pure Raycast on `split_circuit` (Top-Down 21-Beam Raycasts + All 4 Onboard F1 T-Cams, 3-Car Photo Finish):**
 
-**P2 Trailing-Car Perspective (`BLUE`, seed 7 — bumper-to-bumper chase, `99.1%` finish):** shows how the ViT actively tracks the rival car directly ahead, lights up the open passing gap beside it, and locks onto its flank during wheel-to-wheel cornering without colliding:
+![4-Car Pure Raycast split_circuit Top-Down + All 4 Onboard Cams](assets/split_circuit_raycast_4cars_cams.gif)
 
-![Full-Lap Egocentric Camera vs ViT Attention Overlay — P2 Trailing Car](assets/vision_ego_attention_p2.gif)
+**Pure CV Front Cam Only (`jepa_v3`, iter 625) — 100% Zero-Shot Win on `split_circuit` (Both Cars Clean + ViT Attention):**
 
-### 4-Car Raycast Racing — 3D Broadcast Demo
-> **Full HD Demo (1280×720 MP4, 21 s):** [assets/demo_race.mp4](assets/demo_race.mp4) — 4-car shared-policy racing on `mega_circuit` with live 3D rangefinder laser rays (**magenta** = rival spotted, **red/yellow/green** = wall distance), live F1 leaderboard, randomized speeds, overtake banners, and a clean 4/4 checkered-flag finish.
+![Pure CV 4-Panel split_circuit Zero-Shot Win](assets/split_circuit_vision_pure_cv_4panel.gif)
 
-![4-Car POMDP Racing Demo Preview](assets/demo_preview.gif)
+**Vision + 6 Side Blind-Spot Rays (iter 191) — Both Cars Clean + ViT Attention on `split_circuit`:**
+
+![Vision + 6 Side Rays 4-Panel split_circuit](assets/split_circuit_vision_sideray_4panel.gif)
+
+### 2. `grand_prix` & OOD `oval` — Onboard Camera vs. ViT `[CLS]` Attention Overlays
+* **P1 Winner (`RED`, `grand_prix` seed 13 — `15.1 s` win with live overtake):**
+  ![Full-Lap Egocentric Camera vs ViT Attention Overlay — P1](assets/vision_ego_attention.gif)
+* **P2 Trailing Car (`BLUE`, `grand_prix` seed 7 — `100%` bumper-to-bumper rival tracking, `99.1%` finish):**
+  ![Full-Lap Egocentric Camera vs ViT Attention Overlay — P2 Trailing Car](assets/vision_ego_attention_p2.gif)
+* **Additional Clips:** [Vision + Side Rays P2 (`grand_prix`)](assets/vision_sideray_attention_p2.gif) · [Zero-Shot OOD `oval` Attention](assets/ood_oval_attention.gif) · [Phase 2 4-Car `mega_circuit` HD Broadcast MP4 (21 s)](assets/demo_race.mp4) ([GIF Preview](assets/demo_preview.gif))
 
 ---
 
@@ -33,34 +46,41 @@ Full-lap onboard camera feed (`grand_prix`, `15.1 s` winning lap with live overt
 
 ```text
 .
-├── .venv/                                # Local Python 3.11 virtual environment
-├── req.txt                               # Pinned dependencies (MuJoCo, PyTorch, imageio-ffmpeg, etc.)
-├── plan.md                               # Original Phase 1 specification
-├── README.md                             # Complete documentation & reference guide
+├── .venv/                                            # Local Python 3.11 virtual environment
+├── req.txt                                           # Pinned dependencies (MuJoCo, PyTorch, imageio-ffmpeg, etc.)
+├── plan.md                                           # Original Phase 1 specification
+├── README.md                                         # Complete documentation, results & engineering log
+├── colab_train.ipynb                                 # Ready-to-run Google Colab Pro L4/A100 GPU trainer (auto-EGL + Drive)
+├── experiments/
+│   └── jepa_v3_more_cars/
+│       └── train.py                                  # Pure-CV front-cam-only 4–6 car split_circuit launcher (Mac & Colab)
 ├── assets/
-│   ├── vision_ego_attention.gif          # Full-lap split raw ego camera vs ViT attention (P1 winner, overtake)
-│   ├── vision_ego_attention_p2.gif       # Full-lap split raw ego camera vs ViT attention (P2 rival-tracking chase)
-│   ├── demo_race.mp4                     # Full HD (1280x720, 21s) 4-car broadcast video demo
-│   ├── demo_preview.gif                  # Compact 4-car racing preview GIF
-│   └── split_circuit_map.png             # Top-down blueprint of split_circuit
+│   ├── split_circuit_raycast_4cars_cams.{mp4,gif}    # 4-car pure-raycast split_circuit (top-down + all 4 onboard cams)
+│   ├── split_circuit_vision_pure_cv_broadcast.mp4    # 1280x720 5-panel Pure CV zero-shot win on split_circuit
+│   ├── split_circuit_vision_pure_cv_4panel.gif       # 2x2 both-cars clean + ViT attention GIF (Pure CV on split_circuit)
+│   ├── split_circuit_vision_sideray_broadcast.mp4    # 1280x720 5-panel Vision + 6 Side Rays on split_circuit
+│   ├── split_circuit_vision_sideray_4panel.gif       # 2x2 both-cars clean + ViT attention GIF (Vision + Side Rays)
+│   ├── vision_ego_attention.gif                      # grand_prix P1 winner raw vs ViT attention
+│   ├── vision_ego_attention_p2.gif                   # grand_prix P2 bumper-to-bumper rival tracking raw vs ViT attention
+│   ├── vision_sideray_attention_p2.gif               # grand_prix P2 Vision + 6 Side Rays attention
+│   ├── ood_oval_attention.gif                        # Zero-shot OOD oval attention GIF
+│   ├── demo_race.mp4 / demo_preview.gif              # Phase 2 4-car mega_circuit broadcast demo
+│   └── split_circuit_map.png                         # Top-down blueprint of split_circuit
 ├── pomdp_car_mujoco/
 │   ├── __init__.py
-│   ├── vision.py                         # HybridViTEncoder (2-layer Conv stem -> 8x8 -> 2-layer Pre-LN ViT)
-│   ├── model.py                          # GTrXLActorCritic (raycast or vision + EMA target_vit + JEPA/aux heads)
-│   ├── buffer.py                         # ContextWindowBuffer + SequenceRolloutBuffer + VisionSequenceRolloutBuffer
-│   ├── assets.py                         # Phase 1 MJCF generator (car, walls, obstacles, goal, 15 rays)
-│   ├── env.py                            # Phase 1 Gymnasium POMDP wrapper (MuJoCoCarPOMDP)
-│   ├── train_ppo.py                      # Phase 1 headless parallel PPO trainer
-│   ├── eval_view.py                      # Phase 1 macOS mjpython viewer + policy loader (excludes train-only aux)
-│   ├── plot_attention.py                 # Phase 1 causal self-attention heatmap & 2D trajectory visualizer
-│   ├── race_assets.py                    # Phase 2/3 N-car, F1 T-cam, & closed-loop circuits (4 tracks + split islands)
-│   ├── race_env.py                       # Phase 2/3 N-car POMDP wrapper (raycast OR 64x64/84x84 egocentric RGB)
-│   ├── train_race_ppo.py                 # Shared-policy PPO trainer (3-group clip, JEPA EMA, VICReg, 8-panel plots)
-│   ├── eval_race_view.py                 # Interactive mjpython N-car race viewer (raycast & vision checkpoints)
-│   ├── eval_vision_probes.py             # ViT [CLS] attention overlays, full-race split GIF, & e_t vs z_t probes
-│   └── record_demo.py                    # Headless MuJoCo offscreen HD MP4 & GIF demo recorder
-├── checkpoints*/                         # Saved best / latest / periodic .pt weights & training_history.json
-└── plots*/                               # Reward curves & 6-panel training dashboards
+│   ├── vision.py                                     # HybridViTEncoder (Conv stem -> 8x8 or 8x16 pano -> 2-layer Pre-LN ViT)
+│   ├── model.py                                      # GTrXLActorCritic (raycast/vision + side_encoder + EMA target_vit + JEPA)
+│   ├── buffer.py                                     # ContextWindowBuffer + SequenceRolloutBuffer + VisionSequenceRolloutBuffer
+│   ├── assets.py / env.py / train_ppo.py             # Phase 1 single-car POMDP obstacle arena
+│   ├── eval_view.py / plot_attention.py              # Phase 1 viewer, shared _load_policy (excludes train-only aux) & plots
+│   ├── race_assets.py                                # N-car MJCF, F1 T-cam, left/right pano cams, 4 closed-loop circuits
+│   ├── race_env.py                                   # N-car POMDP env (raycast, 64x64 vision, 64x128 pano, + shared EGL renderer)
+│   ├── train_race_ppo.py                             # Shared-policy PPO trainer (3-group clip, JEPA EMA, VICReg, 8-panel plots)
+│   ├── eval_race_view.py                             # Interactive mjpython viewer (--show-attention, --allow-pause, --human-car, --steer-deadzone)
+│   ├── eval_vision_probes.py                         # Linear probes, single/dual-car attention GIFs, & 5-panel 1280x720 MP4s
+│   └── record_demo.py                                # Headless HD MP4 & GIF recorder (--showcase & --four-car-cams)
+├── checkpoints*/                                     # Saved best / latest / periodic .pt weights & training_history.json
+└── plots*/                                           # Reward curves & 6/8-panel training dashboards
 ```
 
 ---
@@ -82,10 +102,12 @@ flowchart TD
     end
 
     subgraph TEMPORAL["GTrXL Temporal Belief Backbone (K=16 Rolling Context)"]
-        TOK["Compose Token tau_t = [e_t, a_{t-1}, r_{t-1}] (R^67) + Learned PosEmbed"]
+        SIDE["Optional Side Radar Encoder (--vision-side-rays): 6 Flank Rays -> 2s-1 -> MLP -> LN(16)"]
+        TOK["Compose Token tau_t = [e_t (64), opt e_side (16), a_{t-1} (2), r_{t-1} (1)] + PosEmbed"]
         MASK["Causal + Episode/DNF Boundary Attention Mask"]
         GTRXL["2-Layer GRU-Gated Pre-LN Causal Transformer (d=64, 4 Heads, gate_bias=0.5)"]
         ZOUT["Final LayerNorm -> Temporal Latent Belief z_t (R^64)"]
+        SIDE -.-> TOK
         TOK --> GTRXL
         MASK --> GTRXL
         GTRXL --> ZOUT
@@ -129,15 +151,17 @@ flowchart TD
 ### Architecture Specifications — `pomdp_car_mujoco/vision.py` & `pomdp_car_mujoco/model.py`
 
 * **Token Construction:**
-  $$\tau_t^{(i)} = \big[\, o_t^{(i)} \text{ or } e_t^{(i)},\; a_{t-1}^{(i)},\; r_{t-1}^{(i)} \,\big]$$
+  $$\tau_t^{(i)} = \big[\, o_t^{(i)} \text{ or } e_t^{(i)},\; (\text{optional } e_{\text{side}}^{(i)}),\; a_{t-1}^{(i)},\; r_{t-1}^{(i)} \,\big]$$
   * Phase 1 (raycast): `18 + 2 + 1 = 21` dims
   * Phase 2 (raycast): `48 + 2 + 1 = 51` dims (invariant to $N$)
-  * Phase 3 (vision): `64 + 2 + 1 = 67` dims (`HybridViTEncoder` embedding `e_t ∈ R^64`, invariant to $N$)
+  * Phase 3A (pure vision): `64 + 2 + 1 = 67` dims (`HybridViTEncoder` `e_t ∈ R^64`, `LayerNorm` $\mu=0,\sigma=1$)
+  * Phase 3B (`--vision-side-rays`): `64 + 16 + 2 + 1 = 83` dims entering `token_embed` (`6` noisy flank distances centered `2s - 1` → `Linear(6→16) → GELU → Linear(16→16) → LayerNorm(16)` so `e_side` matches `e_t`'s exact $\mu=0,\sigma=1$ scale!)
+  * Optional `--vision-pano`: `64×128` `[Left | Front | Right]` `198°` stitched RGB with `8×16 = 128` ViT patches.
 * **Context Window:** Rolling **`K = 16`** timesteps (`0.8 s` at 20 Hz raycast; `1.6 s` at 10 Hz vision with `action_repeat = 2`).
 * **Backbone Parameters:**
   * Raycast `GTrXLActorCritic`: **`170,181`** params (`L = 2`, `d_model = 64`, `n_heads = 4`, GRU gates `gate_bias = 0.5`).
-  * Vision `GTrXLActorCritic` (inference): **`~281k`** params (`110k` Hybrid ViT + `171k` GTrXL/Actor/Critic); JEPA `target_vit` + `predictor` are **automatically excluded during eval/inference** (`_load_policy` in `eval_view.py`).
-* **3-Group Independent Gradient Clipping (`max_grad_norm = 0.5` each):** Clips `vision_encoder.*`, `GTrXL + Actor + Aux`, and `critic.*` independently so large ViT or Critic gradients never shrink GTrXL/Actor updates.
+  * Vision + 6 Side Rays `GTrXLActorCritic`: **`282,821` inference params** (`110,176` ViT + `165,504` GTrXL + `416` `side_encoder` + `6,725` embeds/heads), **`299,909` trainable**, **`410,085` total** including frozen EMA `target_vit` (`110k`) + JEPA predictor (`17k`), which are **automatically excluded during eval/inference** (`_load_policy` in `eval_view.py`).
+* **3-Group Independent Gradient Clipping (`max_grad_norm = 0.5` each):** Clips `vision_encoder.*`, `GTrXL + Actor + SideEncoder + Aux`, and `critic.*` independently so large ViT or Critic gradients never shrink GTrXL/Actor updates.
 
 ### Decentralized Execution, Shared-Parameter Self-Play
 In Phase 2, all $N$ cars share a **single network $\theta$**, yet their observations and 16-step memory windows are **strictly separated** across the batch dimension (`[N_agents, K=16, 51]`):
@@ -249,9 +273,39 @@ Achieved **97.5–100% clean finish rate**, **5% car DNF rate**, **`+451` mean r
 | **`mega_v2`** → Unseen physics: **grip = 0.65** (slippery, 4c) | **100%** | 54% | 61.6% | 44.6 s | 3.8 |
 | **`mega_v2`** → Unseen track: **`oval`** (`5.2 m` wide, 4c) | **67%** | 58% | 82.1% | 15.4 s | 5.0 |
 | **`mega_v2`** → Unseen track: **`grand_prix`** (`5.0 m` narrow chicane) | 0% | 17% | 60.1% | n/a | 4.0 |
+| **`mega_v2`** (trained: `mega_circuit`, 4c raycast) → Unseen **`split_circuit`** (`4c`, 16 seeds) | **100% (16/16)** | 44% (up to 75%) | 76.2% | **47.6 s** | 3.6 |
+| **`jepa_v3`** (trained: `grand_prix`, 2c **Pure CV**) → Unseen **`split_circuit`** (`2c`, 10 seeds) | 10% (`seed=3` **100% win**) | 35% | 42.3% | **50.4 s** | 0.5 |
+| **`vision_sideray`** (Colab **iter 191**, 2c `grand_prix`) → Unseen **`split_circuit`** (`2c`, 10 seeds) | 0% (early ckpt) | 0% (stops at 48.4% hairpin) | 46.3% | n/a | 1.0 |
 | **`race_torque`** (trained: 2c `grand_prix`) → **4c `mega_circuit`** | **100%** | **83%** | 78.9% | **35.6 s** | 2.2 |
 
-**Takeaway:** Training on the harder, tighter `grand_prix` track transfers **100% zero-shot** to the 2.5× larger 4-car `mega_circuit`, and speed randomization + $N$-invariant observations give **100% zero-shot transfer** across unseen car counts (`2 → 6`), speeds (`7.2 m/s`), and reduced tire grip (`0.65x`).
+**Takeaway:** Training on the harder, tighter `grand_prix` track transfers **100% zero-shot** to the 2.5× larger 4-car `mega_circuit`, `mega_v2` transfers **16/16 (100%) zero-shot** to the unseen multi-branch `split_circuit`, and pure `64×64` vision (`jepa_v3`) can already complete full `100%` zero-shot laps on `split_circuit` (`50.4 s`)—while adding 6 side blind-spot rays eliminates early Turn-1 vision crashes (`0/10` vs. `5/10`).
+
+---
+
+## Current Workings, Engineering Failures & Lessons Learned
+
+### What Works Reliably Right Now
+* **Pure Raycast (`mega_v2_4cars`):** `97.5–100%` clean finishes on `mega_circuit`, **`16/16` (100%) zero-shot wins** on unseen `split_circuit`, and zero-shot transfer across `2 → 6` cars, `7.2 m/s` speeds, and `0.65×` slippery grip.
+* **Pure CV Vision (`jepa_v3`, zero raycasts):** `8/8` (100%) deterministic finishes on `grand_prix` (`15.1 s` laps with overtaking), genuine temporal physics inference (`Speed R²: 0.414 → 0.730`, `Wall R²: 0.237 → 0.547`), and clean `100%` zero-shot `split_circuit` laps (`seed=3`).
+* **Fast Hybrid Vision (`--vision-side-rays`):** `2.65×` faster than 3-cam panorama (`115–121 FPS` Mac, `~275 FPS` Colab L4 GPU) with matched `LayerNorm` modality scaling (`e_t` & `e_side` both $\mu=0, \sigma=1$), eliminating early Turn-1 crashes on `split_circuit` (`0/10` early crashes by iter 191).
+* **Colab Pro L4 GPU Pipeline (`colab_train.ipynb`):** Full hardware-accelerated EGL rendering (`0.73 ms/frame`, `1,365 render FPS`) + disconnect-safe Drive checkpointing & auto-resume.
+* **Interactive 3D Diagnostics (`eval_race_view.py`):** Live 3D AR ViT attention projected inside the render camera (`--show-attention`), pause & single-step (`--allow-pause`), Arrow-key human driving vs. AI (`--human-car`), and steering jitter deadzone (`--steer-deadzone`).
+
+### Resolved Engineering Failures (Root Cause → Fix)
+| Failure Observed | Root Cause | Fix Applied |
+|---|---|---|
+| **JEPA embedding collapse (`e_t_std → 0.007`)** | Plain MSE next-latent loss found trivial constant embedding solution | Switched to frozen EMA `target_vit` (`tau=0.99`) + masked cosine loss (`0.15`) + VICReg variance hinge (`0.10`, target `0.25`) → `e_t_std ∈ [0.40, 0.75]` |
+| **GTrXL gradient starvation (`G0/G1 ≈ 0.003`)** | `--detach-critic` + `actor_gain=0.01` + `gate_bias=2.0` + single global `clip_grad_norm_` let Critic/ViT squash GTrXL grads | Raised `actor_init_gain=0.10`, lowered `gate_bias=0.5`, and split into **3 independent grad-clip groups (`ViT \| GTrXL+Actor \| Critic`)** → `36–47×` healthier gradients |
+| **Onboard camera near-clipping (`< 2.6 m` invisible)** | MuJoCo multiplies `znear` by `model.stat.extent` (`~52 m`); `znear=0.05` clipped everything near the bumper | Set `znear="0.002"` (`~0.10 m`), raised F1 T-cam to `z=0.52` pitched `14°` down, added gradient skybox |
+| **3-cam panorama (`--vision-pano`) 2.6× slowdown** | `3×` MuJoCo renders/step + `3.9×` quadratic ViT attention (`129²/65²` tokens) dropped throughput `121 → 45 FPS` | Added fast `--vision-side-rays` + `side_encoder` (`LayerNorm(16)`) reusing already-computed side flank rays at `0%` render overhead |
+| **Colab L4 stuck at `9 FPS` (`5,238 ms` / 40 frames)** | Colab lacked `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` (silently fell back to CPU Mesa `llvmpipe`) + `VectorRaceEnv` created `N` separate EGL contexts | Auto-wrote `10_nvidia.json` + shared **1 single `mujoco.Renderer`** across all parallel `VectorRaceEnv` arenas → **`179×` faster rendering** (`5,238 ms → 29.3 ms`) |
+| **Side-ray scale mismatch (`150×` lower variance than `e_t`)** | Raw `[0, 1]` side rays ($\sigma \approx 0.25$, 6 dims) concatenated next to `LayerNorm(64)` `e_t` ($\sigma \approx 1.0$, 64 dims) | Added modality-aligned `side_encoder` (`2s-1 → Linear(6→16) → GELU → Linear(16→16) → LayerNorm(16)`) |
+
+### Open Failure Modes & Next Experiments
+1. **Unseen `split_circuit` bimodality (Pure CV `jepa_v3`):** Trained only on 82 m `grand_prix`, Pure CV crashes at Turn 1 on `5/10` seeds of `split_circuit` (when spawned facing the wider 8.8 m entry), even though it wins `100%` cleanly on `seed=3`.
+2. **Early checkpoint hairpin clip (`vision_sideray` at iter 191):** Consistently reaches `48.4%` (`9/10` seeds) with zero Turn-1 crashes, but currently clips the sharp `48.4%` 90° hairpin—needs continued training to iter `600–1,000` (running on Colab) or `split_circuit` fine-tuning.
+3. **Late-stage raycast regression on `split_circuit` (`latest_race_model.pt` iter 854):** Collapsed into reverse-stalling at spawn (`prog% ≈ -2%`), whereas `best_race_model.pt` (iter 299) remained healthy and `mega_v2_4cars/best_race_model.pt` dominated with **16/16** zero-shot wins.
+4. **2-car → 4-car unseen rival colors in vision:** 2-car vision models (`RED` vs `BLUE`) have never seen **green** or **yellow** cars in their front camera. Use [`experiments/jepa_v3_more_cars/train.py`](experiments/jepa_v3_more_cars/train.py) to train (or `--warmstart-2car` fine-tune) 4–6 cars natively on `split_circuit`.
 
 ---
 
@@ -283,23 +337,51 @@ python -m pomdp_car_mujoco.train_race_ppo \
   --save-dir checkpoints_race_grand_prix_2cars_vision_jepa_v3 \
   --plot-dir plots_race_grand_prix_2cars_vision_jepa_v3
 
-# (Optional dense depth ablation: replace --aux-next-latent with --aux-raycast --aux-raycast-coef 0.5)
+# 2. Train Fast Vision + 6 Side Blind-Spot Rays (zero extra renders, 2.65x faster than 3-cam pano)
+python -m pomdp_car_mujoco.train_race_ppo \
+  --obs-mode vision --vision-side-rays --image-size 64 --action-repeat 2 \
+  --track grand_prix --num-cars 2 --num-races 4 \
+  --rollout-steps 256 --minibatch-chunks 16 --iterations 1000 \
+  --detach-critic --gate-bias 0.5 \
+  --aux-next-latent --aux-coef 0.15 --ema-tau 0.99 \
+  --var-reg-coef 0.10 --var-target 0.25 \
+  --lr 5e-5 --target-kl 0.015 --device auto
 
-# 2. Watch trained vision racers live in 3D MuJoCo (press [ or ] to view onboard car0_ego_cam!)
+# 3. Train Pure-CV (front cam only) with 4+ cars on split_circuit (separate experiment dir)
+python experiments/jepa_v3_more_cars/train.py --num-cars 4 --num-races 2
+# (Or warm-start from 2-car jepa_v3: add --warmstart-2car --iterations 1400)
+
+# 4. Interactive 3D Viewer with AR ViT Attention HUD, Pause/Single-Step, Human Control & Deadzone
+#    Press ']' to cycle onboard cams (attention HUD auto-follows!), Space/P to pause, '.' to step 1 frame
 mjpython -m pomdp_car_mujoco.eval_race_view \
   --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
-  --rays none --episodes 5
+  --track split_circuit --track-override \
+  --show-attention --allow-pause --steer-deadzone 0.06 --rays none --episodes 5
 
-# 3. Run ViT [CLS] attention heatmaps & e_t vs. z_t linear probes
+#    Race against the AI! Drive BLUE (car 1) with Arrow keys (Up/Down/Left/Right, X=coast)
+mjpython -m pomdp_car_mujoco.eval_race_view \
+  --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
+  --human-car 1 --show-attention --attention-car 0 --allow-pause --rays none --episodes 0
+
+# 5. Run ViT [CLS] attention heatmaps, e_t vs. z_t linear probes, 4-panel GIF & 5-panel 1280x720 MP4
 python -m pomdp_car_mujoco.eval_vision_probes \
   --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
   --probe-steps 2000 --clip-steps 80 --deterministic --device mps
 
-# 4. Generate full-lap split Raw Ego Camera vs. ViT Attention Overlay GIF
 python -m pomdp_car_mujoco.eval_vision_probes \
   --checkpoint checkpoints_race_grand_prix_2cars_vision_jepa_v3/best_race_model.pt \
-  --full-race-gif assets/vision_ego_attention.gif --seed 13 --car-idx 0 --device mps
+  --track split_circuit --seed 3 --broadcast-mp4 assets/split_circuit_vision_pure_cv_broadcast.mp4
+
+# 6. Record 4-car Pure-Raycast Top-Down + All 4 Onboard Camera Feeds (MP4 + GIF)
+python -m pomdp_car_mujoco.record_demo --four-car-cams \
+  --checkpoint checkpoints_race_mega_v2_4cars/best_race_model.pt \
+  --track split_circuit --seed 0 --stride 2 \
+  --out assets/split_circuit_raycast_4cars_cams.mp4 \
+  --gif assets/split_circuit_raycast_4cars_cams.gif
 ```
+
+### Google Colab Pro (L4 / A100 GPU)
+Open [`colab_train.ipynb`](colab_train.ipynb) in Google Colab (**Runtime → Change runtime type → L4 GPU**). It automatically configures `MUJOCO_GL=egl` + `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` (179× GPU rendering speedup), writes checkpoints/plots directly to Google Drive, and auto-resumes if a session disconnects.
 
 ### Phase 2 — Multi-Car Racing (Raycast: Train, View, Record)
 ```bash

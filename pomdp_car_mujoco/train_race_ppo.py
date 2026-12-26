@@ -60,7 +60,16 @@ class VectorRaceEnv:
 
     def __init__(self, num_races: int, env_kwargs: Dict[str, Any], seed: int) -> None:
         self.num_races = int(num_races)
-        self.envs = [MuJoCoRacePOMDP(**env_kwargs) for _ in range(self.num_races)]
+        # Share a single MuJoCo offscreen Renderer (GL/EGL context) across all
+        # parallel arenas to prevent Linux EGL context-switch stalls/deadlocks.
+        first_env = MuJoCoRacePOMDP(**env_kwargs)
+        self.envs = [first_env]
+        for _ in range(1, self.num_races):
+            kw = dict(env_kwargs)
+            if first_env.obs_mode == "vision":
+                kw["shared_renderer"] = first_env._renderer
+                kw["shared_side_renderer"] = first_env._side_renderer
+            self.envs.append(MuJoCoRacePOMDP(**kw))
         self.num_cars = self.envs[0].num_cars
         self.num_agents = self.num_cars * self.num_races
         self.obs_mode = self.envs[0].obs_mode
